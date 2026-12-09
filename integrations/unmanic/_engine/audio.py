@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from .config import AudioConfig
-from .constants import COMMENTARY_PATTERN, spanish_variant
+from .constants import COMMENTARY_PATTERN, UNTAGGED_LANGUAGES, spanish_variant
 from .probe import StreamInfo
 
 # Within Spanish, Castilian first (the default for a Spain household), then an
@@ -18,6 +18,21 @@ def _variant_rank(stream: StreamInfo) -> int:
         return 0
     return _SPANISH_VARIANT_RANK[spanish_variant(stream.title)]
 
+
+def _main_stream(streams: list[StreamInfo]) -> StreamInfo | None:
+    """The source's own audio: flagged original, else default, else first.
+
+    Commentary is only considered when there is nothing else.
+    """
+    candidates = [s for s in streams if not COMMENTARY_PATTERN.search(s.title)]
+    candidates = candidates or streams
+    for flagged in ("is_original", "is_default"):
+        for stream in candidates:
+            if getattr(stream, flagged):
+                return stream
+    return candidates[0] if candidates else None
+
+
 AudioActionType = Literal["copy", "encode"]
 
 
@@ -29,6 +44,7 @@ class AudioAction:
     channels: int = 0
     bitrate: int = 0
     source_index: int = 0  # input stream index for encode source
+    original: bool = False  # flag the output track as the original audio
 
 
 def build_audio_plan(
@@ -39,24 +55,26 @@ def build_audio_plan(
     Returns a list of AudioAction describing each output audio track:
     copy (passthrough original) or encode (new AAC stereo).
     """
-    # 1. Filter to keep_languages (empty = keep all)
-    if config.keep_languages:
-        kept = [s for s in streams if s.language in config.keep_languages]
-        # Safety: never drop ALL audio. If no stream matches the keep list
-        # (e.g. untagged 'und' audio, or a language not in keep_languages),
-        # fall back to keeping every original track rather than emitting a
-        # video-only file. Dropping all audio is never an acceptable outcome.
-        if not kept and streams:
-            kept = list(streams)
-    else:
-        kept = list(streams)
+    main = _main_stream(streams)
 
-    # 2. Remove commentary (fall back to pre-filter list if all removed)
+    # 1. Remove commentary, unless there is nothing else. This runs before the
+    # language filter: a commentary in a kept language must not count as a match
+    # and push out the film's own audio (an Italian film with an English one).
+    kept = list(streams)
     if config.remove_commentary:
-        before_commentary = list(kept)
-        kept = [s for s in kept if not COMMENTARY_PATTERN.search(s.title)]
-        if not kept and before_commentary:
-            kept = before_commentary
+        kept = [s for s in streams if not COMMENTARY_PATTERN.search(s.title)] or kept
+
+    # 2. Filter to keep_languages (empty = keep all). The main track and untagged
+    # tracks always stay, since either may be the original audio. If no track is in
+    # a kept language, keep them all.
+    if any(s.language in config.keep_languages for s in kept):
+        kept = [
+            s
+            for s in kept
+            if s.language in config.keep_languages
+            or s.language in UNTAGGED_LANGUAGES
+            or s is main
+        ]
 
     # 3. Sort by priority
     priority_map = {lang: i for i, lang in enumerate(config.priority)}
@@ -78,9 +96,21 @@ def build_audio_plan(
     }
 
     for stream in kept:
-        keep_original = stream.channels <= 2 or config.preserve_surround
+        keep_original = (
+            stream.channels <= 2
+            or config.preserve_surround
+            # No stereo derivative will stand in for it.
+            or stream.language not in stereo_languages
+        )
         if keep_original:
-            actions.append(AudioAction(stream=stream, action="copy"))
+            # Flag a main track kept despite its language: the next pass cannot
+            # rely on the default flag, which moves to default_language.
+            original = stream.is_original or (
+                stream is main and stream.language not in config.keep_languages
+            )
+            actions.append(
+                AudioAction(stream=stream, action="copy", original=original)
+            )
 
         # Add stereo if surround and language matches, unless one is already present
         if (

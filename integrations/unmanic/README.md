@@ -47,9 +47,10 @@ Optional env: `PYFLOWS_FFMPEG`, `PYFLOWS_FFPROBE` (default: jellyfin-ffmpeg).
   HEVC temp is several GB and will fill a small root disk.
 - **Shared GPU:** keep the worker count low (1–2). Unmanic ties concurrency to
   worker count, so that throttles concurrent VAAPI encodes.
-- **Audio safety:** pyflows never drops *all* audio — if no track matches a
-  profile's `keep_languages` (e.g. untagged `und` audio), it keeps the original
-  tracks rather than emitting a video-only file.
+- **Audio safety:** commentary is removed before filtering by language, and the main
+  track (flagged original, else default, else first) and untagged tracks are always
+  kept, whatever `keep_languages` says. If no track matches, all are kept. A plan that
+  would still drop all audio is refused, since Unmanic replaces the original.
 
 ## Tests
 
