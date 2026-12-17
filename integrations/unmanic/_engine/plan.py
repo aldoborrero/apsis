@@ -6,7 +6,7 @@ from typing import Literal
 
 from .audio import AudioAction, build_audio_plan
 from .config import ProfileConfig
-from .constants import spanish_variant
+from .constants import UNTAGGED_LANGUAGES, spanish_variant
 from .probe import ProbeResult, StreamInfo, probe_file
 from .subtitles import filter_subtitles
 
@@ -20,6 +20,7 @@ ReasonCode = Literal[
     "subtitle_track_count_changed",
     "subtitle_track_changed",
     "no_video_stream",
+    "audio_would_be_lost",
 ]
 
 LANGUAGE_NAMES = {
@@ -67,6 +68,7 @@ class AudioTrackPlan:
     title_before: str | None
     title_after: str
     default: bool
+    original: bool = False
 
 
 @dataclass
@@ -146,7 +148,7 @@ def _track_title(
     # (Matroska omits the default "und"). Title both like the mkv side, or the
     # title written from the mp4 never matches again and the file is re-queued.
     # Both get the same readable name instead of an empty " / AAC / Stereo".
-    if language in ("", "und"):
+    if language in UNTAGGED_LANGUAGES:
         lang = "Unknown"
     else:
         lang = LANGUAGE_NAMES.get(language, language.upper())
@@ -200,6 +202,28 @@ def plan_from_probe(
         )
 
     audio_plan = build_audio_plan(probe.audio, profile.audio)
+    if probe.audio and not audio_plan:
+        # Unmanic replaces the original, so a silent output is unrecoverable.
+        return FilePlan(
+            status="unsupported",
+            compliant=False,
+            should_skip=True,
+            source_probe=probe,
+            output=output,
+            video=VideoPlan(
+                source_index=probe.video.index,
+                source_codec=probe.video.codec,
+                target_codec=profile.video.codec,
+                action="unsupported",
+            ),
+            reasons=[
+                PlanReason(
+                    code="audio_would_be_lost",
+                    message="the plan keeps none of the source's audio tracks",
+                    scope="audio",
+                )
+            ],
+        )
     kept_subs = filter_subtitles(probe.subtitles, profile.subtitles)
     default_audio_pos = select_default_audio_pos(
         audio_plan, profile.audio.default_language
@@ -287,6 +311,7 @@ def plan_from_probe(
                 title_before=current.title if current else None,
                 title_after=expected_title,
                 default=default,
+                original=action.original,
             )
         )
         if current is not None and (

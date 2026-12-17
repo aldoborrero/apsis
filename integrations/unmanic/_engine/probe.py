@@ -16,6 +16,7 @@ class StreamInfo:
     width: int = 0
     height: int = 0
     is_default: bool = False
+    is_original: bool = False
     color_transfer: str = ""
     color_primaries: str = ""
     color_space: str = ""
@@ -52,6 +53,7 @@ def parse_probe_output(raw_json: str) -> ProbeResult:
             width=stream.get("width", 0),
             height=stream.get("height", 0),
             is_default=bool(disposition.get("default", 0)),
+            is_original=bool(disposition.get("original", 0)),
             color_transfer=stream.get("color_transfer", ""),
             color_primaries=stream.get("color_primaries", ""),
             color_space=stream.get("color_space", ""),

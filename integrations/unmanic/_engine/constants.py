@@ -4,6 +4,9 @@ import re
 
 COMMENTARY_PATTERN = re.compile(r"commentary|director|description", re.IGNORECASE)
 
+# mp4 probes an untagged track as "und", mkv as "".
+UNTAGGED_LANGUAGES = ("", "und")
+
 # Spanish dubs come in two variants that share the ``spa`` tag; streaming rips
 # (Disney+, Netflix) tell them apart only by the track title. Checked in order, so
 # a title written by a previous pass ("Spanish (Spain) / ...") maps back to itself.

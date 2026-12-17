@@ -193,3 +193,128 @@ def test_spanish_variant_detection(title, expected):
     from _engine.constants import spanish_variant
 
     assert spanish_variant(title) == expected
+
+
+# --- Audio selection: never lose the film's own audio ---------------------------
+
+COMMENTARY = "Commentary by writer/director Giuseppe Tornatore"
+
+
+def _audio(index, language, channels=6, title=None, default=0, original=0):
+    stream = _stream(
+        index, "audio", "ac3", language, title, default=default, channels=channels
+    )
+    stream["disposition"]["original"] = original
+    return stream
+
+
+def _plan_audio(cfg, *audio, profile="movie"):
+    return plan_from_probe(
+        "/media/in.mkv", _probe(_stream(0, "video", "hevc"), *audio), cfg.profiles[profile]
+    )
+
+
+def _languages(plan):
+    return [a.language for a in plan.audio]
+
+
+def _remuxed(plan):
+    """The streams of the file a plan produces, as the next scan would probe them."""
+    return [
+        _audio(i, a.language, a.target_channels, a.title_after, int(a.default), int(a.original))
+        | {"codec_name": a.target_codec}
+        for i, a in enumerate(plan.audio, start=1)
+    ]
+
+
+def test_commentary_never_replaces_a_foreign_main_track(cfg):
+    # Cinema Paradiso: the only "kept language" track is the commentary.
+    plan = _plan_audio(cfg, _audio(1, "ita", default=1), _audio(2, "eng", 2, COMMENTARY))
+
+    assert _languages(plan) == ["ita"]
+
+
+@pytest.mark.parametrize("language", [None, "", "und"])
+def test_commentary_never_replaces_an_untagged_main_track(cfg, language):
+    plan = _plan_audio(
+        cfg, _audio(1, language, default=1), _audio(2, "eng", 2, "Director's Commentary")
+    )
+
+    assert [a.source_index for a in plan.audio] == [1]
+
+
+def test_foreign_main_track_survives_next_to_a_dub(cfg):
+    plan = _plan_audio(cfg, _audio(1, "ita", 2, default=1), _audio(2, "eng", 2))
+
+    assert sorted(_languages(plan)) == ["eng", "ita"]
+
+
+def test_untagged_track_survives_next_to_a_tagged_one(cfg):
+    plan = _plan_audio(cfg, _audio(1, "eng", 2, default=1), _audio(2, "und", 2))
+
+    assert sorted(_languages(plan)) == ["eng", "und"]
+
+
+def test_original_flag_beats_the_default_flag(cfg):
+    # A French MULTi rip of an American film: French is default, English original.
+    plan = _plan_audio(
+        cfg, _audio(1, "fre", 2, default=1), _audio(2, "eng", 2, original=1)
+    )
+
+    assert _languages(plan) == ["eng"]
+
+
+def test_other_dubs_are_still_dropped(cfg):
+    plan = _plan_audio(
+        cfg,
+        _audio(1, "eng", 2, default=1),
+        _audio(2, "spa", 2),
+        _audio(3, "ger", 2),
+        _audio(4, "eng", 2, "Commentary"),
+    )
+
+    assert _languages(plan) == ["eng", "spa"]
+
+
+def test_foreign_main_track_survives_a_second_pass(cfg):
+    # The first pass makes the English dub the default, so "default" alone would
+    # no longer identify the Italian track.
+    first = _plan_audio(cfg, _audio(1, "ita", 2, default=1), _audio(2, "eng", 2))
+    again = _plan_audio(cfg, *_remuxed(first))
+
+    assert sorted(_languages(again)) == ["eng", "ita"]
+    assert again.should_skip, [r.message for r in again.reasons]
+
+
+def test_original_disposition_reaches_ffmpeg(cfg):
+    probe = _probe(
+        _stream(0, "video", "hevc"), _audio(1, "ita", 2, default=1), _audio(2, "eng", 2)
+    )
+    args = _cmd(cfg, "movie", probe)
+
+    assert args[args.index("-disposition:a:0") + 1] == "default"  # English
+    assert args[args.index("-disposition:a:1") + 1] == "original"  # Italian
+
+
+def test_surround_without_a_stereo_derivative_is_kept(cfg):
+    profile = cfg.profiles["movie"].model_copy(deep=True)
+    profile.audio.preserve_surround = False
+    probe = _probe(_stream(0, "video", "hevc"), _audio(1, "fre", default=1))
+
+    assert _languages(plan_from_probe("/media/in.mkv", probe, profile)) == ["fre"]
+
+
+def test_a_plan_that_would_lose_all_audio_is_refused(cfg, monkeypatch):
+    monkeypatch.setattr("_engine.plan.build_audio_plan", lambda streams, config: [])
+    plan = _plan_audio(cfg, _audio(1, "eng", default=1))
+
+    assert plan.status == "unsupported"
+    assert plan.should_skip
+    assert [r.code for r in plan.reasons] == ["audio_would_be_lost"]
+
+
+def test_a_source_without_audio_is_still_processed(cfg):
+    probe = _probe(_stream(0, "video", "h264"))
+    plan = plan_from_probe("/media/in.mkv", probe, cfg.profiles["movie"])
+
+    assert plan.status == "changes_required"

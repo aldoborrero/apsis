@@ -88,7 +88,15 @@ def build_encode_command_from_plan(
                 b=f"{_default_audio_bitrate(profile, audio_item.language)}k",
             )
         cmd.set_metadata(a_idx, "title", audio_item.title_after)
-        cmd.set_disposition(a_idx, "default" if audio_item.default else "0")
+        flags = [
+            flag
+            for flag, on in (
+                ("default", audio_item.default),
+                ("original", audio_item.original),
+            )
+            if on
+        ]
+        cmd.set_disposition(a_idx, "+".join(flags) or "0")
 
     # --- Subtitles ---
     for subtitle_item in plan.subtitles:
