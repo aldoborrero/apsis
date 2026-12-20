@@ -51,8 +51,8 @@ pub enum HdrPolicy {
 #[serde(deny_unknown_fields)]
 pub struct VideoConfig {
     pub codec: VideoCodec,
-    // Used by the VAAPI backend in US2 (main10 / p010 for 10-bit sources) — keep.
-    #[serde(default = "d_bit_depth")]
+    /// Target depth for encoded video: 8 or 10 bits on both CPU and VAAPI.
+    #[serde(default = "d_bit_depth", deserialize_with = "de_bit_depth")]
     pub bit_depth: u8,
     #[serde(default = "d_encoder")]
     pub encoder: Encoder,
@@ -67,7 +67,7 @@ pub struct VideoConfig {
     // spec 004 coverage additions (all optional/additive).
     /// Encoder speed preset. **CPU-encoder only** (libx265/libsvtav1); the VAAPI
     /// backend has no `-preset` equivalent, so it is ignored on the VAAPI path (a
-    /// VAAPI `compression_level` mapping is deferred). Default on CPU is `medium`.
+    /// VAAPI `compression_level` mapping is deferred). Defaults: x265 `medium`, SVT-AV1 `6`.
     #[serde(default)]
     pub preset: Option<String>,
     /// Downscale-if-larger target, e.g. `"1080p"` or `"1920x1080"`.
@@ -95,6 +95,13 @@ pub enum Crop {
 
 fn d_bit_depth() -> u8 {
     10
+}
+
+fn de_bit_depth<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    match u8::deserialize(d)? {
+        v @ (8 | 10) => Ok(v),
+        _ => Err(de::Error::custom("video.bit_depth must be 8 or 10")),
+    }
 }
 fn d_encoder() -> Encoder {
     Encoder::Vaapi

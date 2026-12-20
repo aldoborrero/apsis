@@ -1,7 +1,7 @@
 //! Materialize a [`FilePlan`] into an ffmpeg command (port of
 //! `_engine/command.py`'s `build_encode_command_from_plan`).
 
-use crate::config::{Encoder, HardwareConfig, Profile, VideoCodec};
+use crate::config::{Encoder, HardwareConfig, HdrPolicy, Profile, VideoCodec};
 use crate::error::EngineError;
 use crate::ffmpeg::FfmpegCommand;
 use crate::plan::{FilePlan, TrackAction, VideoAction, parse_resolution_height};
@@ -62,65 +62,10 @@ pub fn build_command(
 ) -> Result<FfmpegCommand, EngineError> {
     let mut cmd = FfmpegCommand::new();
     cmd.set_ffmpeg_path(opts.ffmpeg_path);
+    // Non-replacing plans now name a predictable sibling. Refuse an existing file.
+    cmd.set_overwrite(plan.output.replace_original);
 
-    let use_vaapi = profile.video.encoder == Encoder::Vaapi && !opts.use_cpu;
-    if let Some(hw) = opts.hardware {
-        cmd.configure_hardware(hw);
-    }
-    if use_vaapi {
-        cmd.set_vaapi_device(opts.vaapi_device);
-        if let Some(v) = &plan.source_probe.video {
-            cmd.set_input_codec(&v.codec);
-        }
-    }
-    cmd.add_input(&plan.output.input_path, &[]);
-
-    // --- Video ---
-    let v_idx = cmd.map_stream("0:v:0");
-    if plan.video.action == VideoAction::Copy {
-        cmd.set_codec(v_idx, "copy", &[]);
-    } else if use_vaapi {
-        let codec = profile.video.codec;
-        let async_depth = opts.hardware.map_or(4, |h| h.vaapi.async_depth);
-        let mut vopts = profile.video.quality.rc_opts(true)?;
-        vopts.push(("async_depth", async_depth.to_string()));
-        // AMD a53_cc workaround: emit HDR SEI only, dropping a53_cc, on hevc/h264.
-        // The engine only targets hevc/av1; av1 has no SEI concept, so scope to hevc.
-        if codec == VideoCodec::Hevc {
-            vopts.push(("sei", "hdr".to_string()));
-        }
-        cmd.set_codec(v_idx, vaapi_encoder(codec), &vopts);
-    } else {
-        let mut copts = profile.video.quality.rc_opts(false)?;
-        copts.push((
-            "preset",
-            profile
-                .video
-                .preset
-                .clone()
-                .unwrap_or_else(|| "medium".to_string()),
-        ));
-        cmd.set_codec(v_idx, cpu_encoder(profile.video.codec), &copts);
-    }
-    cmd.set_metadata(v_idx, "title", "");
-
-    // max_resolution: downscale only, and only when the video is being encoded
-    // (a `-vf` with `-c:v copy` is rejected by ffmpeg). Backend-specific filter —
-    // `scale_vaapi` runs on the uploaded VAAPI surface, `scale` on CPU frames.
-    // `-1`/`-2` keeps the source aspect (CPU rounds width to even for the encoder).
-    if plan.video.action != VideoAction::Copy
-        && let Some(max) = profile.video.max_resolution.as_deref()
-        && let Some(target_h) = parse_resolution_height(max)
-        && let Some(src) = &plan.source_probe.video
-        && src.height > target_h
-    {
-        let filter = if use_vaapi {
-            format!("scale_vaapi=w=-1:h={target_h}")
-        } else {
-            format!("scale=-2:{target_h}")
-        };
-        cmd.add_video_filter(&filter);
-    }
+    configure_video(&mut cmd, plan, profile, opts)?;
 
     // --- Audio ---
     for item in &plan.audio {
@@ -180,6 +125,113 @@ pub fn build_command(
 
     cmd.set_output(&plan.output.output_path);
     Ok(cmd)
+}
+
+fn configure_video(
+    cmd: &mut FfmpegCommand,
+    plan: &FilePlan,
+    profile: &Profile,
+    opts: &BuildOptions<'_>,
+) -> Result<(), EngineError> {
+    let encoding = plan.video.action != VideoAction::Copy;
+    let tonemap =
+        encoding && plan.source_probe.is_hdr() && profile.video.hdr_policy == HdrPolicy::Tonemap;
+    let use_vaapi = encoding && profile.video.encoder == Encoder::Vaapi && !opts.use_cpu;
+    let pixel_format = if profile.video.bit_depth == 10 {
+        "yuv420p10le"
+    } else {
+        "yuv420p"
+    };
+    if let Some(hw) = opts.hardware {
+        cmd.configure_hardware(hw);
+    }
+    if use_vaapi {
+        cmd.set_vaapi_device(opts.vaapi_device);
+        cmd.set_vaapi_bit_depth(profile.video.bit_depth);
+        if !tonemap && let Some(v) = &plan.source_probe.video {
+            cmd.set_input_codec(&v.codec);
+        }
+        cmd.add_video_filter(if profile.video.bit_depth == 10 {
+            "scale_vaapi=format=p010"
+        } else {
+            "scale_vaapi=format=nv12"
+        });
+    }
+    cmd.add_input(&plan.output.input_path, &[]);
+
+    // --- Video ---
+    let v_idx = cmd.map_stream("0:v:0");
+    if plan.video.action == VideoAction::Copy {
+        cmd.set_codec(v_idx, "copy", &[]);
+    } else if use_vaapi {
+        let codec = profile.video.codec;
+        let async_depth = opts.hardware.map_or(4, |h| h.vaapi.async_depth);
+        let mut vopts = profile.video.quality.rc_opts(true)?;
+        vopts.push(("async_depth", async_depth.to_string()));
+        // AMD a53_cc workaround: emit HDR SEI only, dropping a53_cc, on hevc/h264.
+        // The engine only targets hevc/av1; av1 has no SEI concept, so scope to hevc.
+        if codec == VideoCodec::Hevc {
+            vopts.push(("sei", "hdr".to_string()));
+        }
+        cmd.set_codec(v_idx, vaapi_encoder(codec), &vopts);
+    } else {
+        let mut copts = profile.video.quality.rc_opts(false)?;
+        copts.push((
+            "preset",
+            profile
+                .video
+                .preset
+                .clone()
+                .unwrap_or_else(|| match profile.video.codec {
+                    VideoCodec::Hevc => "medium".to_string(),
+                    VideoCodec::Av1 => "6".to_string(),
+                }),
+        ));
+        copts.push(("pix_fmt", pixel_format.to_string()));
+        cmd.set_codec(v_idx, cpu_encoder(profile.video.codec), &copts);
+    }
+    cmd.set_metadata(v_idx, "title", "");
+
+    if tonemap {
+        // Software tone mapping is shared by CPU and VAAPI. Decode to system
+        // memory first, then upload the SDR frames if encoding on the GPU.
+        cmd.add_software_video_filter(&format!(
+            "zscale=transfer=linear:npl=100,format=gbrpf32le,tonemap=tonemap=hable,zscale=primaries=bt709:transfer=bt709:matrix=bt709:range=limited,format={pixel_format}"
+        ));
+        cmd.add_output_args(
+            &[
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-colorspace",
+                "bt709",
+                "-color_range",
+                "tv",
+            ]
+            .map(String::from),
+        );
+    }
+
+    // max_resolution: downscale only, and only when the video is being encoded
+    // (a `-vf` with `-c:v copy` is rejected by ffmpeg). Backend-specific filter —
+    // `scale_vaapi` runs on the uploaded VAAPI surface, `scale` on CPU frames.
+    // `-1`/`-2` keeps the source aspect (CPU rounds width to even for the encoder).
+    if plan.video.action != VideoAction::Copy
+        && let Some(max) = profile.video.max_resolution.as_deref()
+        && let Some(target_h) = parse_resolution_height(max)
+        && let Some(src) = &plan.source_probe.video
+        && src.height > target_h
+    {
+        let filter = if use_vaapi {
+            format!("scale_vaapi=w=-1:h={target_h}")
+        } else {
+            format!("scale=-2:{target_h}")
+        };
+        cmd.add_video_filter(&filter);
+    }
+
+    Ok(())
 }
 
 /// A transcode backend: turns a plan into a concrete ffmpeg command.
@@ -285,6 +337,31 @@ mod tests {
     }
 
     #[test]
+    fn vaapi_tonemap_runs_before_upload_and_preserves_target_depth() {
+        let probe = Probe {
+            video: Some(StreamInfo {
+                color_transfer: "smpte2084".into(),
+                ..video("hevc")
+            }),
+            ..Default::default()
+        };
+        for (depth, surface) in [(8, "nv12"), (10, "p010")] {
+            let mut prof = profile();
+            prof.video.hdr_policy = HdrPolicy::Tonemap;
+            prof.video.bit_depth = depth;
+            let file_plan = plan("hdr.mkv", &probe, &prof);
+            let argv = vaapi().build(&file_plan, &prof).unwrap().build();
+            assert!(
+                !argv.iter().any(|s| s == "-hwaccel"),
+                "tone mapping needs software frames"
+            );
+            let filters = &argv[argv.iter().position(|s| s == "-vf").unwrap() + 1];
+            assert!(filters.find("tonemap=").unwrap() < filters.find("hwupload").unwrap());
+            assert!(filters.ends_with(&format!("scale_vaapi=format={surface}")));
+        }
+    }
+
+    #[test]
     fn vaapi_video_only() {
         let probe = Probe {
             video: Some(video("h264")),
@@ -305,7 +382,7 @@ mod tests {
             "-map",
             "0:v:0",
             "-vf",
-            "format=nv12,hwupload_vaapi",
+            "format=p010le,hwupload,scale_vaapi=format=p010",
             "-c:v:0",
             "hevc_vaapi",
             "-qp:v:0",
@@ -345,7 +422,7 @@ mod tests {
             "-map",
             "0:a:0",
             "-vf",
-            "format=nv12,hwupload_vaapi",
+            "format=p010le,hwupload,scale_vaapi=format=p010",
             "-c:v:0",
             "hevc_vaapi",
             "-qp:v:0",
@@ -392,6 +469,8 @@ mod tests {
             "22",
             "-preset:v:0",
             "medium",
+            "-pix_fmt:v:0",
+            "yuv420p10le",
             "-metadata:s:v:0",
             "title=",
             "in.mkv",
@@ -531,7 +610,9 @@ mod tests {
         let plan = plan("in.mkv", &probe, &prof);
         let joined = vaapi().build(&plan, &prof).unwrap().build().join(" ");
         assert!(
-            joined.contains("-vf format=nv12,hwupload_vaapi,scale_vaapi=w=-1:h=1080"),
+            joined.contains(
+                "-vf format=p010le,hwupload,scale_vaapi=format=p010,scale_vaapi=w=-1:h=1080"
+            ),
             "{joined}"
         );
 
@@ -550,7 +631,7 @@ mod tests {
         };
         let plan_sd = crate::plan::plan("in.mkv", &probe_sd, &prof);
         let joined = vaapi().build(&plan_sd, &prof).unwrap().build().join(" ");
-        assert!(!joined.contains("scale_vaapi"), "no downscale: {joined}");
+        assert!(!joined.contains("scale_vaapi=w="), "no downscale: {joined}");
     }
 
     #[test]

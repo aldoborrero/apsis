@@ -1,0 +1,21 @@
+[package]
+name = "apsis-cli"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Read-only local media inspection and legacy plan previews"
+
+[[bin]]
+name = "apsis"
+path = "src/main.rs"
+
+[dependencies]
+apsis-engine = { path = "../apsis-engine" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "time"] }
+toml = "0.8"
+
+[lints]
+workspace = true

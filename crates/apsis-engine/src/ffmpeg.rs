@@ -20,12 +20,14 @@ pub struct FfmpegCommand {
     metadata: Vec<(usize, String, String)>,
     dispositions: BTreeMap<usize, String>,
     video_filters: Vec<String>,
+    software_video_filters: Vec<String>,
     extra_output_args: Vec<String>,
-    global_opts: Vec<String>,
+    overwrite: bool,
     vaapi_device: Option<String>,
     vaapi_name: String,
     vaapi_hw_decode_codecs: Vec<String>,
     vaapi_upload_filter: String,
+    vaapi_bit_depth: Option<u8>,
     input_codec: Option<String>,
     ffmpeg_path: String,
     output: String,
@@ -40,8 +42,9 @@ impl Default for FfmpegCommand {
             metadata: Vec::new(),
             dispositions: BTreeMap::new(),
             video_filters: Vec::new(),
+            software_video_filters: Vec::new(),
             extra_output_args: Vec::new(),
-            global_opts: vec!["-y".to_string(), "-nostdin".to_string()],
+            overwrite: true,
             vaapi_device: None,
             vaapi_name: "va".to_string(),
             vaapi_hw_decode_codecs: DEFAULT_VAAPI_HW_DECODE_CODECS
@@ -49,6 +52,7 @@ impl Default for FfmpegCommand {
                 .map(|s| (*s).to_string())
                 .collect(),
             vaapi_upload_filter: "format=nv12,hwupload_vaapi".to_string(),
+            vaapi_bit_depth: None,
             input_codec: None,
             ffmpeg_path: "ffmpeg".to_string(),
             output: String::new(),
@@ -126,6 +130,10 @@ impl FfmpegCommand {
         self.dispositions.insert(idx, value.to_string());
     }
 
+    pub(crate) fn set_overwrite(&mut self, overwrite: bool) {
+        self.overwrite = overwrite;
+    }
+
     pub fn set_output(&mut self, path: &str) {
         self.output = path.to_string();
     }
@@ -142,6 +150,25 @@ impl FfmpegCommand {
         self.video_filters.push(filter.to_string());
     }
 
+    /// Filters applied to software-decoded frames, before the VAAPI upload.
+    pub fn add_software_video_filter(&mut self, filter: &str) {
+        self.software_video_filters.push(filter.to_string());
+    }
+
+    pub fn set_vaapi_bit_depth(&mut self, depth: u8) {
+        self.vaapi_bit_depth = Some(depth);
+    }
+
+    fn upload_filter(&self) -> &str {
+        // Adapt the stock upload graph only. An explicit custom graph is opaque;
+        // rewriting substrings can also change options of unrelated filters in it.
+        match (self.vaapi_upload_filter.as_str(), self.vaapi_bit_depth) {
+            ("format=nv12,hwupload_vaapi", Some(10)) => "format=p010le,hwupload",
+            ("format=nv12,hwupload_vaapi", Some(_)) => "format=nv12,hwupload",
+            (configured, _) => configured,
+        }
+    }
+
     fn use_hw_decode(&self) -> bool {
         match &self.input_codec {
             Some(c) => self.vaapi_hw_decode_codecs.iter().any(|x| x == c),
@@ -152,8 +179,11 @@ impl FfmpegCommand {
     /// Build the complete ffmpeg argument vector (deterministic ordering).
     #[must_use]
     pub fn build(&self) -> Vec<String> {
-        let mut args = vec![self.ffmpeg_path.clone()];
-        args.extend(self.global_opts.iter().cloned());
+        let mut args = vec![
+            self.ffmpeg_path.clone(),
+            (if self.overwrite { "-y" } else { "-n" }).to_string(),
+            "-nostdin".to_string(),
+        ];
 
         if let Some(device) = &self.vaapi_device {
             args.push("-init_hw_device".to_string());
@@ -189,12 +219,11 @@ impl FfmpegCommand {
             args.push(spec.clone());
         }
 
-        // Compose the single `-vf` chain: the VAAPI upload (SW-decode path only)
-        // comes first so any added filter (e.g. `scale_vaapi`) runs on the uploaded
-        // surface; CPU/HW-decode paths carry only the added filters.
-        let mut vf: Vec<String> = Vec::new();
+        // Compose the single `-vf` chain: software filters (e.g. tone mapping),
+        // then VAAPI upload when needed, then filters on the encoding surface.
+        let mut vf = self.software_video_filters.clone();
         if self.vaapi_device.is_some() && !self.use_hw_decode() {
-            vf.push(self.vaapi_upload_filter.clone());
+            vf.push(self.upload_filter().to_string());
         }
         vf.extend(self.video_filters.iter().cloned());
         if !vf.is_empty() {
@@ -290,6 +319,21 @@ mod tests {
             "out.mkv",
         ];
         assert_eq!(c.build(), expected);
+    }
+
+    #[test]
+    fn upload_depth_is_reversible_and_custom_graph_is_preserved() {
+        let mut c = FfmpegCommand::new();
+        c.set_vaapi_bit_depth(10);
+        assert_eq!(c.upload_filter(), "format=p010le,hwupload");
+        c.set_vaapi_bit_depth(8);
+        assert_eq!(c.upload_filter(), "format=nv12,hwupload");
+
+        let mut hw = HardwareConfig::default();
+        hw.vaapi.upload_filter = "format=p010le,hwupload,scale_vaapi=format=nv12".into();
+        c.configure_hardware(&hw);
+        c.set_vaapi_bit_depth(10);
+        assert_eq!(c.upload_filter(), hw.vaapi.upload_filter);
     }
 
     #[test]

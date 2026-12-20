@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/apsis-cli",
     "crates/apsis-engine",
     "crates/apsis-common",
     "crates/apsis-coordinator",
