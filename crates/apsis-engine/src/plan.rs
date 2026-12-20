@@ -340,7 +340,7 @@ pub fn plan_with(
     let output_path = if profile.output.replace_original {
         py_with_suffix(input_path, &output_ext)
     } else {
-        format!("<temp>{output_ext}")
+        py_with_suffix(input_path, &format!(".apsis-output{output_ext}"))
     };
     let src_suffix = py_suffix(input_path); // includes the dot, or "" (Python `.suffix`)
     let source_container = {
@@ -423,6 +423,15 @@ pub fn plan_with(
             code: ReasonCode::ContainerMismatch,
             message: format!("extension {shown} differs from target {output_ext}"),
             scope: PlanScope::Container,
+        });
+    }
+
+    if probe.is_hdr() && profile.video.hdr_policy == HdrPolicy::Tonemap {
+        video_action = VideoAction::Encode;
+        reasons.push(PlanReason {
+            code: ReasonCode::VideoCodecMismatch,
+            message: "HDR to SDR tone mapping requested".to_string(),
+            scope: PlanScope::Video,
         });
     }
 

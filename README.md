@@ -29,6 +29,21 @@ point of an orbit, mirroring the central-coordinator / orbiting-workers topology
 
 ---
 
+## Preview one file locally
+
+```sh
+nix run .#apsis-cli -- inspect -- clip.mkv
+nix run .#apsis-cli -- plan --config profiles.toml --profile demo -- clip.mkv
+```
+
+Both commands return one JSON object. The standalone `apsis-cli` package includes
+ffprobe and needs no broker, GPU or daemon. With Cargo, use `cargo run --locked -p apsis-cli -- …`
+with a trusted `ffprobe` on `PATH`. `inspect` reports the
+engine's partial inventory; `plan` previews its legacy decision without encoding,
+enqueuing or writing to the input. A `noop` is not a preservation guarantee.
+See the [JSON v1 contract and example profile](docs/cli-v1.md) for supported
+containers, rules, probe limits and exit codes.
+
 ## How it works
 
 ```
