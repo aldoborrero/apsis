@@ -31,7 +31,7 @@ fn endpoint(row: &Observation, hz: Option<u64>) -> Option<(u64, u64)> {
             (Some(rate), Some(n))
                 if rate != 0 && duration.checked_mul(rate)? == u64::from(n) * 1000 =>
             {
-                total = total.checked_add(u64::from(n))?
+                total = total.checked_add(u64::from(n))?;
             }
             _ => return None,
         }

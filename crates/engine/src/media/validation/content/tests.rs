@@ -4,6 +4,7 @@
 use std::io::{Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 
+use super::super::ebml::{HEADER, SEGMENT, UID};
 use super::super::test_support::*;
 use super::super::{SizeLimit, range, validate, validate_copy};
 use super::*;

@@ -1,7 +1,11 @@
-//! Read-only projection of an identity-bound TrackEntry observation. No wire
+//! Read-only projection of an identity-bound `TrackEntry` observation. No wire
 //! representation and no conversion to an inventory, recommendation or plan.
 mod agreement;
-use super::*;
+use super::{
+    BTreeMap, BTreeSet, Bindings, Declarations, EvidenceState, Findings, Inventory, Mapping,
+    ROLE_FLAGS, Role, Stream, TitleHints, Track, TrackKind, TrackUid, Value, assess_roles,
+    language_reading, object, probe_tag, text, unspecified_language,
+};
 use crate::media::{
     inventory, iso,
     model::{Blocker, SourceIdentity},
@@ -28,6 +32,7 @@ pub enum EffectiveLanguage<'a> {
 impl<'a> EffectiveLanguage<'a> {
     /// Effective spelling, never a semantic declaration. No fallback for an
     /// unsupported or malformed preferred field.
+    #[must_use]
     pub fn value(self) -> Option<&'a str> {
         match self {
             Self::DefaultEnglish => Some("eng"),
@@ -95,8 +100,11 @@ pub enum BindingError {
 }
 
 /// Project all rows or none. Bind an optional inventory by stat identity,
-/// complete unique UID set and TrackType; check original identity properties
-/// when published. TrackNumber is never a mkvmerge id or FFmpeg stream index.
+/// complete unique UID set and `TrackType`; check original identity properties
+/// when published. `TrackNumber` is never a mkvmerge id or `FFmpeg` stream index.
+/// Callers must bound inventories separately: blocker cloning and binding index
+/// the supplied inventory (including streams and candidates) before the UID-set
+/// check; the physical reader's track limit does not bound this work.
 pub fn project<'a>(
     obs: &'a TrackObservation,
     inv: Option<&Inventory>,
@@ -120,7 +128,13 @@ pub fn project<'a>(
     let mut by_uid = BTreeMap::new();
     for (&uid, entry) in &obs.entries {
         let probe = if let Some((i, v)) = &bindings {
-            let t = &i.tracks[v.tracks[&uid].expect("unique UID set checked")];
+            let t = v
+                .tracks
+                .get(&uid)
+                .copied()
+                .flatten()
+                .and_then(|index| i.tracks.get(index))
+                .ok_or(BindingError::UidSet)?;
             check_address(uid, entry, t)?;
             let stream = v.streams.get(&uid).copied();
             if let Some(s) = stream
@@ -219,16 +233,22 @@ fn declared<'a>(
     }
 }
 
+// RFC 8794 §6.1 applies the schema default only at zero payload length.
+// A nonempty payload of NUL padding still has a (possibly unsupported) spelling.
+fn legacy_spelling(fields: &PhysicalTrack) -> Option<&str> {
+    fields
+        .language
+        .as_deref()
+        .filter(|_| !fields.language_empty_element)
+}
+
 fn project_row<'a>(
     entry: &'a PhysicalEntry,
     probe: Option<(&Track, Option<&Stream>)>,
 ) -> ProjectedTrack<'a> {
     let p = &entry.fields;
     let mut f = Findings::default();
-    let legacy = p
-        .language
-        .as_deref()
-        .map(|s| declared(s, LanguageElement::Legacy, &mut f));
+    let legacy = legacy_spelling(p).map(|s| declared(s, LanguageElement::Legacy, &mut f));
     let (selected, mut declarations, shadowed) = if let Some(raw) = &p.language_bcp47 {
         let (selected, preferred) = declared(raw, LanguageElement::Bcp47, &mut f);
         (selected, preferred, legacy.map(|(_, d)| d))
@@ -370,9 +390,9 @@ fn compare_tools(
 ) -> Corroboration {
     if paired.is_none() {
         if t.mapping == Mapping::Conflict {
-            f.conflict("mapping_conflict")
+            f.conflict("mapping_conflict");
         } else {
-            f.review("unproven_mapping")
+            f.review("unproven_mapping");
         }
     }
     let props = object(Some(&t.mkvmerge.0), "properties", f);
@@ -388,11 +408,12 @@ fn compare_tools(
     let iso = text(prop("language"), f);
     // A generic eng/en may just expose the legacy field's default even when
     // an explicit BCP47 wins. There is no competing physical declaration.
+    let legacy = legacy_spelling(p);
     let legacy_default = |v: Option<&str>| {
-        p.language.is_none() && v.is_some_and(|s| iso::canonical_base(s) == Some("en"))
+        legacy.is_none() && v.is_some_and(|s| iso::canonical_base(s) == Some("en"))
     };
     if !legacy_default(iso) {
-        compare_language(p.language.as_deref().or(selected), iso, f);
+        compare_language(legacy.or(selected), iso, f);
     }
     let ietf = text(prop("language_ietf"), f);
     compare_language(selected, ietf, f);
@@ -403,7 +424,7 @@ fn compare_tools(
     let names = [text(prop("track_name"), f), probe_tag(tags, "title", f)];
     for title in names.into_iter().flatten() {
         match p.name.as_deref() {
-            Some(s) if s != title => f.conflict("probe_name_disagreement"),
+            Some(name) if name != title => f.conflict("probe_name_disagreement"),
             None if !title.is_empty() => f.review("uncorroborated_probe_name"),
             _ => (),
         }

@@ -1,5 +1,6 @@
 use std::io::{Seek, SeekFrom};
 
+use super::super::ebml::{HEADER, SEGMENT};
 use super::super::test_support::*;
 use super::*;
 
@@ -57,7 +58,11 @@ fn physical_values_bind_to_exact_uid_and_individual_flag() {
             elem(NAME, "Pista ñ\0\0".as_bytes()),
         ]
         .concat();
-        entries.extend(entry((1 << 53) + 1 + i as u64, 2 + i as u16, &fields));
+        entries.extend(entry(
+            (1 << 53) + 1 + i as u64,
+            2 + u16::try_from(i).unwrap(),
+            &fields,
+        ));
     }
     let mut tracks = read(&doc(&entries)).unwrap();
     assert_eq!(
@@ -96,13 +101,66 @@ fn physical_values_bind_to_exact_uid_and_individual_flag() {
 }
 
 #[test]
+fn language_default_depends_on_payload_size_not_trimmed_text() {
+    use crate::media::languages::projection::{EffectiveLanguage::*, LanguageElement::*, project};
+
+    for (legacy, bcp, selected, semantic) in [
+        (None, None, DefaultEnglish, None),
+        (Some(&b""[..]), None, DefaultEnglish, None),
+        (Some(&b"\0\0"[..]), None, Uninterpreted(Legacy, ""), None),
+        (
+            Some(&b"eng\0"[..]),
+            None,
+            Declared(Legacy, "eng"),
+            Some("en"),
+        ),
+        (
+            Some(&b""[..]),
+            Some("de-CH"),
+            Declared(Bcp47, "de-CH"),
+            Some("de"),
+        ),
+        (Some(&b""[..]), Some(""), Uninterpreted(Bcp47, ""), None),
+    ] {
+        let mut children = legacy.map_or_else(Vec::new, |raw| elem(ISO, raw));
+        if let Some(tag) = bcp {
+            children.extend(elem(IETF, tag.as_bytes()));
+        }
+        let scratch = Scratch::new();
+        let file = scratch.file("doc", &doc(&entry(1, 1, &children)));
+        let observation = read_observation(&file, &identity(&file)).unwrap();
+        let view = project(&observation, None).unwrap();
+        let track = &view.by_uid[&TrackUid(1.try_into().unwrap())];
+        let fields = &track.physical.fields;
+        assert_eq!(fields.language_empty_element, legacy == Some(&[][..]));
+        assert_eq!(
+            fields.language.as_deref(),
+            legacy.map(|raw| std::str::from_utf8(raw).unwrap().trim_end_matches('\0'))
+        );
+        assert_eq!(track.effective.language, selected);
+        assert_eq!(track.evidence.language.as_deref(), semantic);
+        assert_eq!(track.corroboration.language_pair, None);
+    }
+}
+
+#[test]
+fn zero_length_flags_explicitly_reject_the_observation() {
+    for id in FLAGS {
+        assert_eq!(
+            read(&doc(&entry(1, 1, &elem(id, &[])))),
+            Err(UnsupportedLayout)
+        );
+    }
+}
+
+#[test]
 fn ambiguous_fields_identities_or_invalid_values_give_no_rows() {
     let good = entry(1, 1, &[]);
     let invalid = |second: Vec<u8>| {
         assert_eq!(
             read(&doc(&[good.clone(), second].concat())),
             Err(UnsupportedLayout)
-        )
+        );
     };
     invalid(entry(1, 2, &[]));
     invalid(entry(2, 1, &[]));

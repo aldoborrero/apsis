@@ -11,7 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 
 use super::super::model::Track;
-use super::ebml::*;
+use super::ebml::{
+    CLUSTER, CRC, ENTRY, Elem, IETF, INFO, ISO, NAME, SEEK_HEAD, TRACKS, VOID, document,
+    element_id, elements, entry_uid, one, uint,
+};
 use super::range::{Buffers, View};
 use super::{Edits, NotProven, Result};
 use NotProven::{ContentDifference, UnsupportedLayout};

@@ -25,7 +25,10 @@ fn observation(p: PhysicalTrack) -> TrackObservation {
     }
 }
 fn meta(v: Value) -> Metadata {
-    Metadata(v.as_object().unwrap().clone())
+    let Value::Object(object) = v else {
+        panic!("expected a test metadata object")
+    };
+    Metadata(object)
 }
 fn inventory(obs: &TrackObservation) -> Inventory {
     Inventory {
@@ -141,11 +144,20 @@ fn explicit_zero_and_one_stay_distinct_from_unspecified() {
     }
 }
 
+type LanguageCase<'a> = (
+    Option<&'a str>,
+    Option<&'a str>,
+    EffectiveLanguage<'a>,
+    Option<&'a str>,
+    Option<&'a str>,
+    EvidenceState,
+);
+
 #[test]
-fn language_precedence_and_unsupported_preferred_never_fall_back() {
+fn language_precedence_preserves_conflicts_and_specificity() {
     use EffectiveLanguage::*;
     use LanguageElement::*;
-    for (legacy, bcp, selected, base, region, state) in [
+    assert_languages(&[
         (
             Some("fre"),
             Some("es-MX"),
@@ -194,6 +206,14 @@ fn language_precedence_and_unsupported_preferred_never_fall_back() {
             None,
             EvidenceState::Consistent,
         ),
+    ]);
+}
+
+#[test]
+fn unsupported_preferred_language_never_falls_back() {
+    use EffectiveLanguage::*;
+    use LanguageElement::*;
+    assert_languages(&[
         (
             Some("fre"),
             Some(""),
@@ -250,7 +270,11 @@ fn language_precedence_and_unsupported_preferred_never_fall_back() {
             None,
             EvidenceState::Uncertain,
         ),
-    ] {
+    ]);
+}
+
+fn assert_languages(cases: &[LanguageCase<'_>]) {
+    for &(legacy, bcp, selected, base, region, state) in cases {
         let e = entry(PhysicalTrack {
             language: legacy.map(str::to_owned),
             language_bcp47: bcp.map(str::to_owned),
@@ -492,27 +516,54 @@ fn legacy_default_reported_by_tools_is_not_a_competing_declaration() {
 }
 
 #[test]
+fn empty_legacy_remains_physical_when_probes_report_the_default() {
+    for (bcp, selected, base) in [
+        (None, EffectiveLanguage::DefaultEnglish, None),
+        (
+            Some("de-CH"),
+            EffectiveLanguage::Declared(LanguageElement::Bcp47, "de-CH"),
+            Some("de"),
+        ),
+    ] {
+        let obs = observation(PhysicalTrack {
+            language: Some(String::new()),
+            language_empty_element: true,
+            language_bcp47: bcp.map(str::to_owned),
+            ..Default::default()
+        });
+        let inv = inventory(&obs);
+        let projection = project(&obs, Some(&inv)).unwrap();
+        let row = &projection.by_uid[&uid(u64::MAX)];
+        assert_eq!(row.effective.language, selected);
+        assert_eq!(row.physical.fields.language.as_deref(), Some(""));
+        assert_eq!(row.evidence.language.as_deref(), base);
+        assert!(!row.evidence.reasons.contains("probe_language_disagreement"));
+        assert_eq!(row.corroboration.language_pair, None);
+    }
+}
+
+#[test]
 fn reordered_rows_and_missing_number_never_fall_back_to_local_id() {
-    let mut o = observation(PhysicalTrack::default());
-    let mut i = inventory(&o);
+    let mut obs = observation(PhysicalTrack::default());
+    let mut inv = inventory(&obs);
     let k = uid((1 << 53) + 1);
     let mut e = entry(PhysicalTrack {
         name: Some("Comentarios".into()),
         ..Default::default()
     });
     e.number = 83;
-    o.entries.insert(k, e);
-    let mut row = i.tracks[0].clone();
+    obs.entries.insert(k, e);
+    let mut row = inv.tracks[0].clone();
     row.uid = Some(k);
     row.mkvmerge_id = Some(37);
     row.mapping = Mapping::Missing;
     row.mkvmerge = meta(json!({"type":"subtitles","properties":{"uid":k.0.get().to_string()}}));
-    i.tracks.push(row);
-    let a = project(&o, Some(&i)).unwrap();
-    i.tracks.reverse();
-    let b = project(&o, Some(&i)).unwrap();
-    assert_eq!(a.by_uid, b.by_uid);
-    let t = &a.by_uid[&k];
+    inv.tracks.push(row);
+    let before = project(&obs, Some(&inv)).unwrap();
+    inv.tracks.reverse();
+    let after = project(&obs, Some(&inv)).unwrap();
+    assert_eq!(before.by_uid, after.by_uid);
+    let t = &before.by_uid[&k];
     assert_eq!(t.physical.number, 83);
     assert!(t.evidence.reasons.contains("unverified_track_number"));
     assert_eq!(t.evidence.title_roles, BTreeSet::from([Role::Commentary]));
@@ -528,8 +579,8 @@ fn bound_language_disagreement_withholds_semantic_value_not_physical_tag() {
     let k = uid(u64::MAX);
     i.streams[0].ffprobe =
         meta(json!({"index":5,"codec_type":"subtitle","tags":{"language":"zh-Hans-TW"}}));
-    let p = project(&o, Some(&i)).unwrap();
-    let t = &p.by_uid[&k];
+    let projected = project(&o, Some(&i)).unwrap();
+    let t = &projected.by_uid[&k];
     assert_eq!(t.evidence.state, EvidenceState::Conflict);
     assert_eq!((&t.evidence.language, &t.evidence.region), (&None, &None));
     assert_eq!(t.effective.language.value(), Some("zh-Hant-TW"));
@@ -563,17 +614,17 @@ fn tool_disagreements_are_diagnostics_not_new_declarations() {
         "probe_name_disagreement",
         "uncorroborated_probe_flag",
     ] {
-        assert!(e.reasons.contains(r), "{r}")
+        assert!(e.reasons.contains(r), "{r}");
     }
     i.tracks[0].mkvmerge.0["properties"]
         .as_object_mut()
         .unwrap()
         .remove("enabled_track");
     i.tracks[0].mapping = Mapping::Missing;
-    let p = project(&o, Some(&i)).unwrap();
-    let e = &p.by_uid[&k].evidence;
+    let unbound = project(&o, Some(&i)).unwrap();
+    let e = &unbound.by_uid[&k].evidence;
     assert_eq!(e.state, EvidenceState::Uncertain);
     assert!(e.reasons.contains("unproven_mapping"));
     assert!(!e.reasons.contains("probe_language_disagreement"));
-    assert!(!p.inventory_blockers.unwrap().is_empty());
+    assert_ne!(unbound.inventory_blockers.unwrap(), []);
 }

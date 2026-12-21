@@ -1,6 +1,6 @@
-//! Physical TrackEntry observation, not an inventory, preservation proof or edit permission.
-//! Walk only finite EBML Header, Segment, Tracks and TrackEntry child envelopes.
-//! Skip the contents of Clusters, SeekHeads, codec data and all other opaque ranges.
+//! Physical `TrackEntry` observation, not an inventory, preservation proof or edit permission.
+//! Walk only finite EBML Header, Segment, Tracks and `TrackEntry` child envelopes.
+//! Skip the contents of Clusters, `SeekHeads`, codec data and all other opaque ranges.
 //! Damage *within* such ranges (including a bad checksum) is outside the observation.
 
 #[cfg(test)]
@@ -10,7 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 
 use super::super::model::{SourceIdentity, TrackUid};
-use super::ebml::*;
+use super::ebml::{
+    CLUSTER, CRC, ENTRY, Elem, IETF, INFO, ISO, NAME, SEEK_HEAD, TRACKS, UID, VOID, document,
+    elements, elements_with_limit, entry_uid, one, uint,
+};
 use super::range::View;
 use super::{NotProven, NotProven::UnsupportedLayout, Result, Side, stable};
 
@@ -20,7 +23,7 @@ const MAX_TEXT: usize = 4096; // per physical string, bytes including any EBML p
 const MAX_FILE: u64 = 1 << 40; // logical bytes, not a budget for reading the payload
 const TRACK_NUMBER: u32 = 0xd7;
 
-/// `None` means no such child in this TrackEntry. No defaults, precedence,
+/// `None` means no such child in this `TrackEntry`. No defaults, precedence,
 /// normalization, role inference or tool projections have been applied.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct PhysicalTrack {
@@ -34,6 +37,9 @@ pub struct PhysicalTrack {
     pub original: Option<bool>,
     pub commentary: Option<bool>,
     pub language: Option<String>,
+    /// True only for a physically present `Language` with zero payload bytes,
+    /// not an omitted field or a nonempty payload of NUL padding.
+    pub language_empty_element: bool,
     pub language_bcp47: Option<String>,
     pub name: Option<String>,
 }
@@ -83,7 +89,7 @@ fn check_header(fields: &[Elem<'_>]) -> Result<()> {
     Ok(())
 }
 
-fn tracks_element<'a>(segment: View<'a>) -> Result<Elem<'a>> {
+fn tracks_element(segment: View<'_>) -> Result<Elem<'_>> {
     let children = elements(segment)?;
     let tracks = one(&children, TRACKS)?;
     one(&children, INFO)?;
@@ -136,7 +142,7 @@ fn track(entry: View<'_>) -> Result<(TrackUid, PhysicalEntry)> {
     for e in fields {
         match e.id {
             // Known repeatable children not used as evidence.
-            VOID | 0x41e4 | 0x003b_4040 | 0x0026_b240 | 0x6fab | 0x6624 => continue,
+            VOID | 0x41e4 | 0x003b_4040 | 0x0026_b240 | 0x6fab | 0x6624 => (),
             id if !seen.insert(id) => return Err(UnsupportedLayout),
             CRC if e.pos == 0 && e.data.len() == 4 => (),
             UID | TRACK_NUMBER | 0x83 => (),
@@ -149,7 +155,10 @@ fn track(entry: View<'_>) -> Result<(TrackUid, PhysicalEntry)> {
             0x55ad => out.text_descriptions = flag(e.data)?,
             0x55ae => out.original = flag(e.data)?,
             0x55af => out.commentary = flag(e.data)?,
-            ISO => out.language = Some(text(e.data, true)?),
+            ISO => {
+                out.language_empty_element = e.data.len() == 0;
+                out.language = Some(text(e.data, true)?);
+            }
             IETF => out.language_bcp47 = Some(text(e.data, true)?),
             NAME => out.name = Some(text(e.data, false)?),
             // Known opaque TrackEntry singleton children (Matroska schema).
@@ -169,11 +178,15 @@ fn track(entry: View<'_>) -> Result<(TrackUid, PhysicalEntry)> {
     ))
 }
 
-/// Observe every TrackEntry by its exact unsigned UID, or return no observations.
-/// Borrow the original pinned local FD and its captured identity; no paths are
-/// opened. Positional reads do not disturb its cursor. Stat checks bracket the
-/// observation; they are not a content fingerprint or proof of media integrity.
-/// Only the finite single-document profile described by this module is supported.
+/// Observe every `TrackEntry` by its exact unsigned UID, or return no observations.
+/// The caller controls locality and access mode: this reader neither checks the
+/// mount or open flags nor opens paths or writes. Positional reads preserve the
+/// cursor. Stat checks bracket the read (regular file, one link, captured device,
+/// inode, size and timestamps); they do not prove a snapshot or media integrity.
+/// The finite profile caps logical size at 1 TiB, lists at 4096 elements, tracks
+/// and direct children per track at 256 each, and each text payload at 4096 B.
+/// These are input limits, not an RSS bound. Zero-byte integer flags (including
+/// `FlagForced` and `FlagCommentary`) are explicitly unsupported, not absent or false.
 pub fn read_observation(file: &File, source: &SourceIdentity) -> Result<TrackObservation> {
     stable(file, source, Side::Source)?;
     if !(1..=MAX_FILE).contains(&source.size) {

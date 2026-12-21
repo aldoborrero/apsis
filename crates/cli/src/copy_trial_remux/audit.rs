@@ -17,7 +17,7 @@ fn owner(uid: Option<TrackUid>) -> &'static str {
 }
 
 pub(super) fn all(before: &Inventory, after: &Inventory, diff: &ManifestDiff, variant: Variant) {
-    assert!(diff.blockers.is_empty());
+    assert_eq!(diff.blockers, []);
     let scope = Scope::permutation(before, after, &[ES, VID, EN])
         .expect("exact total UID permutation and local address witnesses");
     let mut counts = BTreeMap::new();

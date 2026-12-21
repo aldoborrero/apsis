@@ -197,6 +197,32 @@ enum Variant {
     KeepFixtureHeader,
 }
 
+async fn source_header(
+    variant: Variant,
+    src: &PinnedFixture<'_>,
+    inv: &Inventory,
+) -> Option<header::FixtureHeader> {
+    if variant == Variant::Ordinary {
+        return None;
+    }
+    // Bind only the physical source to the complete inventory by UID. Do not
+    // pass off an anonymous output as a source to the source-only reader.
+    let physical =
+        apsis_engine::media::validation::physical::read_observation(&src.file, &inv.source)
+            .unwrap();
+    let view = apsis_engine::media::languages::projection::project(&physical, Some(inv)).unwrap();
+    assert_eq!(view.inventory_blockers.as_deref(), Some([].as_slice()));
+    assert_eq!(
+        view.by_uid[&EN].physical.fields.language_bcp47.as_deref(),
+        Some("en-GB")
+    );
+    assert_eq!(
+        view.by_uid[&ES].physical.fields.language_bcp47.as_deref(),
+        Some("es-MX")
+    );
+    Some(ok(header::FixtureHeader::inspect(&src.file, inv).await))
+}
+
 async fn trial(variant: Variant) {
     let policy = compile_policy(DOC).unwrap();
     let lib = LibraryId::try_from("x".to_owned()).unwrap();
@@ -225,29 +251,7 @@ async fn trial(variant: Variant) {
     assert!(d.titles.is_empty() && d.video.is_none());
     assert_eq!(d.audio_order.as_deref(), Some([ES, EN].as_slice()));
     let inv = &before.inventory;
-    let header = match variant {
-        Variant::Ordinary => None,
-        Variant::KeepFixtureHeader => {
-            // M3 binds the physical source descriptors and TrackNumbers to
-            // the complete inventory by UID. Do not pass an anonymous output
-            // off as a source to that reader: its source-only gate is intact.
-            let physical =
-                apsis_engine::media::validation::physical::read_observation(&src.file, &inv.source)
-                    .unwrap();
-            let view =
-                apsis_engine::media::languages::projection::project(&physical, Some(inv)).unwrap();
-            assert_eq!(view.inventory_blockers.as_deref(), Some([].as_slice()));
-            assert_eq!(
-                view.by_uid[&EN].physical.fields.language_bcp47.as_deref(),
-                Some("en-GB")
-            );
-            assert_eq!(
-                view.by_uid[&ES].physical.fields.language_bcp47.as_deref(),
-                Some("es-MX")
-            );
-            Some(ok(header::FixtureHeader::inspect(&src.file, inv).await))
-        }
-    };
+    let header = source_header(variant, &src, inv).await;
     for bad in [&[EN][..], &[ES, ES], &[VID, EN], &[ES, EN, VID]] {
         assert!(track_order(inv, bad).is_none());
     }
@@ -315,7 +319,8 @@ async fn trial(variant: Variant) {
     }
     evidence::verify_veto(&before, &after, &src_packets, &dst_packets, variant);
     ok(check());
-    assert!(fixture::bytes(&src.file).unwrap() == original);
+    let unchanged = fixture::bytes(&src.file).unwrap() == original;
+    assert!(unchanged, "fixture bytes changed");
     println!(
         "Synthetic only: source bytes and pinned stat unchanged; reviewed input, NOOP output, no release."
     );

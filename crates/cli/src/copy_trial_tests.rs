@@ -46,23 +46,25 @@ async fn synthetic() -> Synthetic {
     fabricate(FixtureShape::Legacy).await
 }
 
+// Fixture fabrication only. The trial writer has no transcoder or muxer.
+async fn fabricate_with(dir: &std::path::Path, tool: Tool, args: &[&str]) {
+    let mut cmd = Command::new(ok(Tool::Limit.path()));
+    cmd.args(["--core=0:0", "--fsize=16777216:16777216", "--"])
+        .arg(ok(tool.path()))
+        .current_dir(dir)
+        .args(args)
+        .env_clear()
+        .env("HOME", "/dev/null")
+        .env("LC_ALL", "C.UTF-8")
+        .stdin(Stdio::null());
+    assert_eq!(ok(probe::capture(cmd, Some(0)).await).0.len(), 0);
+}
+
 async fn fabricate(shape: FixtureShape) -> Synthetic {
     let fixture = Synthetic(PrivateDir::new().unwrap());
     let dir = fd_path(&fixture.0.dir);
-    // Fixture fabrication only. The trial writer has no transcoder or muxer.
-    let checked = async |tool: Tool, args: &[&str]| {
-        let mut cmd = Command::new(ok(Tool::Limit.path()));
-        cmd.args(["--core=0:0", "--fsize=16777216:16777216", "--"])
-            .arg(ok(tool.path()))
-            .current_dir(&dir)
-            .args(args)
-            .env_clear()
-            .env("HOME", "/dev/null")
-            .env("LC_ALL", "C.UTF-8")
-            .stdin(Stdio::null());
-        assert_eq!(ok(probe::capture(cmd, Some(0)).await).0.len(), 0);
-    };
-    checked(
+    fabricate_with(
+        &dir,
         Tool::FixtureAudio,
         &[
             "-nostdin",
@@ -145,7 +147,7 @@ async fn fabricate(shape: FixtureShape) -> Synthetic {
             "other.srt",
         ]);
     }
-    checked(Tool::Muxer, &args).await;
+    fabricate_with(&dir, Tool::Muxer, &args).await;
     fixture
 }
 

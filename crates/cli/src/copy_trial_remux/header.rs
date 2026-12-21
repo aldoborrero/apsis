@@ -1,4 +1,4 @@
-//! Laboratory only: positioned header, timing and TrackEntry evidence for D2b.
+//! Laboratory only: positioned header, timing and `TrackEntry` evidence for D2b.
 //! Use the pinned `MKVToolNix` parser to locate the leaves; never search for byte
 //! patterns, guess a time zone, or round the JSON timestamp. No general EBML
 //! decoder or command-line/date parser here.
