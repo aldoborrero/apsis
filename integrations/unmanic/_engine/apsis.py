@@ -3,20 +3,16 @@
 import json
 import os
 import re
-import selectors
 import stat
-import subprocess
-import sys
-import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from . import _apsis_transport as transport
 from .ugiat import Failure, identity, require
 
-_TIMEOUT = 65  # two serial probes with 30 s each
+_TIMEOUT = transport.TIMEOUT
 _STDOUT = 8 * 1024 * 1024
-_STDERR = 64 * 1024
-_SUPERVISOR = Path(__file__).resolve().with_name("_apsis_child.py")
+_STDERR = transport.STDERR
 _KINDS = {"video", "audio", "subtitle", "attachment", "data", "other"}
 _LIMITS = {
     "packet_payloads",
@@ -79,58 +75,15 @@ def _source(report, expected):
 
 
 def _capture(binary, content, path):
-    deadline = time.monotonic() + _TIMEOUT
-    argv = [
-        sys.executable,
-        "-I",
-        "-S",
-        "-B",
-        str(_SUPERVISOR),
-        binary,
-        "inspect",
-        "--media-v1",
-        content,
-        "--",
-        str(path),
-    ]
-    with subprocess.Popen(
-        argv,
-        cwd="/",
-        # The host may stop its entire process group. Keep the subreaper alive
-        # outside it so EOF on the control pipe still triggers cleanup.
-        start_new_session=True,
-        env={"PATH": os.defpath, "LC_ALL": "C"},
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    ) as proc:
-        try:
-            out = bytearray()
-            err_size = 0
-            with selectors.DefaultSelector() as streams:
-                for pipe in (proc.stdout, proc.stderr):
-                    streams.register(pipe, selectors.EVENT_READ)
-                while streams.get_map():
-                    remaining = deadline - time.monotonic()
-                    require(remaining > 0, "cli_timeout")
-                    for key, _ in streams.select(remaining):
-                        chunk = os.read(key.fd, 65536)
-                        if not chunk:
-                            streams.unregister(key.fileobj)
-                        elif key.fileobj is proc.stderr:
-                            err_size += len(chunk)
-                            require(err_size <= _STDERR, "cli_limit")
-                        else:
-                            require(len(out) + len(chunk) <= _STDOUT, "cli_limit")
-                            out.extend(chunk)
-            rc = proc.wait(timeout=max(0, deadline - time.monotonic()))
-            require(rc in (0, 5), "cli_failed")
-            require(not err_size, "cli_diagnostic")
-            return rc, out
-        except subprocess.TimeoutExpired:
-            raise Failure("cli_timeout") from None
-        finally:
-            proc.stdin.close()  # cancel; supervisor kills the group and reaps probes
+    try:
+        return transport._capture(
+            (binary, "inspect", "--media-v1", content, "--", str(path)),
+            timeout=_TIMEOUT,
+            stdout=_STDOUT,
+            stderr=_STDERR,
+        )
+    except transport.CaptureFailure as exc:
+        raise Failure(str(exc)) from None
 
 
 def _check(condition):

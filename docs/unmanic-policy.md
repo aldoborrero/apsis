@@ -87,4 +87,57 @@ Opciones de perfil (heredables, sin efectos en el ejemplo publicado):
 - `reorder_audio = false` por defecto. Solo `true` permite convertir el ranking ya resuelto en una permutación de **todos** los UIDs de audio entre sus propios huecos. Un cambio requiere orden MKV/FF concordante después de vincular UIDs, pistas ordinarias verificadas con un único default ya declarado y concordante, y ninguna revisión del evaluador. No deduce un default cuando no lo hay. Empates conservan su orden. Vídeo, subtítulos y auxiliares no son piezas de la permutación.
 - `video = { kind = "preserve" }` por defecto. Una declaración explícita como `video = { kind = "encode_if_needed", codec = "hevc", skip_codecs = ["av1", "vp9"] }` sustituye la tabla completa. El target (`hevc` o `av1`) y cada codec admitido en `skip_codecs` son puntos fijos. Solo se evalúa el drift con un vídeo único y codec vinculado. Para proponer encode se exigen flags de rol completos/neutros, sin título significativo ni side-data declarada y transferencia BT.709 concordante y propiedades de pista MKV representables en este subconjunto. Metadatos de mastering, modos estéreo/alpha y propiedades desconocidas no son evidencia para proponer encode. Este subconjunto conservador **no demuestra SDR**, equivalencia de contenido, capacidad de encoder ni retención de color. Cualquier revisión del evaluador, incluida la preferencia por preservar HDR, veta el encode. No se convierte una preferencia en una política de tonemap, force o en garantía.
 
-**Frontera:** `apsis policy plan` es consulta local. `apsis plan --profile …`, `plan_with`, `FilePlan`, el planificador de daemons y el ensayo de copia anterior no consumen este resultado ni son alternativas si falla. No se modifican los hooks, no existe `apply` y no se importan planes JSON. Para una etapa posterior habrá que demostrar por operación y por fuente qué puede preservarse; este informe no resuelve ese problema.
+**Frontera:** `apsis policy plan` es consulta local. `apsis plan --profile …`, `plan_with`, `FilePlan`, el planificador de daemons y el ensayo de copia anterior no consumen este resultado ni son alternativas si falla. No se modifican los hooks instalados, no existe `apply` y no se importan planes JSON. Para una etapa posterior habrá que demostrar por operación y por fuente qué puede preservarse; este informe no resuelve ese problema.
+
+### Simulación privada de los dos hooks (Linux, sin instalar)
+
+[`PolicyLab`](../integrations/unmanic/policy_lab.py) es una entrada separada para un **doble de host**, no un modo del plugin instalado. No importa `plugin.py`, Pyflows ni un planificador Python. No usa YAML ni descubre configuración. En un proceso de laboratorio con el árbol en `sys.path`, la configuración explícita tiene esta forma:
+
+```python
+from integrations.unmanic.policy_lab import PolicyLab
+
+lab = PolicyLab({
+    "mode": "dry_run",
+    "binary": "/tools/apsis",
+    "config": "/src/examples/unmanic/apsis.toml",
+    "revision": "ee2492b8355920e8934c8bdbd16de86c5901b085957c496368d894af9e9a6e2b",
+    "libraries": [{"root": "/tmp/private-fixtures", "id": "movies"}],
+})
+source = "/tmp/private-fixtures/synthetic.mkv"
+lab.on_library_management_file_test({"path": source})
+lab.on_worker_process({"original_file_path": source, "file_in": source})
+```
+
+La revisión anterior corresponde **solo a los bytes del ejemplo**. Fijarla de antemano; no aprenderla de la respuesta ni refrescarla en caso de discrepancia. Las rutas deben ser absolutas y canónicas, sin enlaces simbólicos. La raíz seleccionada debe ser privada (p. ej. `0700`), del usuario del simulador, y contener una fixture regular de ese usuario sin otros enlaces duros. Las asociaciones deben tener raíces disjuntas; el ejecutable y el TOML han de quedar fuera de todas ellas. El doble fija una copia inmutable de esta configuración al construirse. La biblioteca nunca se deduce de nombres, sufijos, entradas temporales ni `file_out`. El worker exige **ambos** campos y la misma ruta; incluso una copia byte a byte es otra entrada. Cada hook apto realiza su propia consulta una vez, con origen fijado y cotejo antes/después; el token de stat se compara sin guardarlo ni convertirlo en permiso. No hay promesa de vigencia entre hooks.
+
+Ejecutar únicamente en un namespace privado Linux con procfs, sin red ni GPU, checkout/herramientas confiables de solo lectura y `/tmp` efímero. `binary` debe ser el ejecutable confiable; `mkvmerge` y `ffprobe` deben estar disponibles en el **PATH mínimo del hijo** (`os.defpath`), no mediante variables heredadas. No colocar un intérprete, un wrapper suministrado por la biblioteca ni un binario ajeno en `binary`. La privacidad y el origen sintético de los medios son condiciones del laboratorio; los permisos de un directorio no prueban su contenido. `APSIS_TEST_CLI=/tools/apsis python3 -B -m pytest -q -p no:cacheprovider --confcutdir=integrations/unmanic integrations/unmanic/tests/test_policy_lab.py` comprueba ambos dobles y crea su propio MKV efímero para consultar los cinco perfiles. No ejecutar contra una biblioteca real.
+
+Solo se informa por el logger del módulo: hook, estado, operación consultiva y números de motivos y revisiones. Un `review` conserva el veto incluso con operación, `blocked` y `abstained` no son `noop`. El adaptador devuelve el mismo objeto del host sin modificarlo: ni agrega ni limpia `exec_command`, `repeat`, `file_move`, destinos o claves de cola, y no produce sidecars. No procesa ni publica salidas. Esto **no protege** de la ejecución que pudiera iniciar otro plugin. No instalar ni conectar este doble a Unmanic, a un broker o a un ejecutor; no se ha probado ese escenario.
+
+### Artefacto local con entrada de plugin
+
+Para probar la **carga por archivo**, y no solo la clase anterior, [`lab_entry/assemble.py`](../integrations/unmanic/lab_entry/assemble.py) construye un directorio con ID `apsis_policy_plan_lab`, distinto de `pyflows_transcode`. Su `info.json` anuncia los dos hooks; su `plugin.py` exporta `on_library_management_file_test(data)` y `on_worker_process(data)` como funciones de módulo. Las dos delegan en **una misma** `PolicyLab`, construida al importar el módulo. No se toca el `plugin.py` instalado. El runtime privado se carga por su ubicación dentro del artefacto, no por una búsqueda de `_engine`, Pyflows o paquetes del host.
+
+El ensamblado contiene **seis archivos**: los dos de entrada, `policy_lab.py` usado byte por byte como `__init__.py` privado, el validador del informe, el transporte y su único supervisor. No incorpora TOML activo, ejecutable, planificador, motor multimedia, SDK, instalador ni herramienta de transferencia. Crea un temporal privado nuevo en `/tmp`, sin aceptar destino; sale y lo retira. Dos construcciones reproducen los mismos nombres, permisos y bytes, no el mismo inode ni los tiempos del sistema de archivos. Para mostrar su manifiesto de hashes dentro del laboratorio:
+
+```sh
+python3 -ISB integrations/unmanic/lab_entry/assemble.py
+```
+
+**Opt-in de la fixture:** solo el host simulado puede añadir, antes de la carga y en ese temporal, `lab-settings.toml` privado (fichero regular del usuario, sin enlaces, máx. 16 KiB, p. ej. `0600`). Solo se admite el layout temporal del ensamblador (`/tmp/apsis-entry-…/apsis_policy_plan_lab`, ambos directorios privados del usuario), no una ubicación ordinaria de plugins. El archivo no se busca en el entorno ni en el directorio de trabajo. El esquema mínimo es el siguiente; **estos valores son marcadores, no una configuración válida**:
+
+```toml
+mode = "dry_run"
+binary = "/LAB-BIN/apsis"
+config = "/LAB-CONFIG/policy.toml"
+revision = "<revision fijada de 64 hex>"
+[[libraries]]
+root = "/LAB-PRIVATE/fixtures"
+id = "movies"
+```
+
+Ausencia, lectura insegura, TOML duplicado, revisión mal formada, modo distinto o clave extra: el módulo queda inerte durante toda la carga; ambos hooks se abstienen, sin recuperar la última configuración ni elegir otra entrada. Una revisión válida pero discrepante en el informe también veta la observación. En caso de runtime incompleto no se busca ninguna implementación alternativa.
+
+**Prueba reproducible:** en el mismo sandbox CPU de la sección anterior (Linux, Python ≥3.11, `/tools/apsis` de confianza, `ffmpeg` para crear la fixture y los dos lectores en el PATH mínimo), ejecutar `APSIS_TEST_CLI=/tools/apsis python3 -B -m pytest -q -p no:cacheprovider --confcutdir=integrations/unmanic integrations/unmanic/tests/test_policy_lab_entry.py`. El host de prueba es un intérprete nuevo `-ISB` con entorno explícito: lee `info.json`, importa `plugin.py` con `spec_from_file_location` y llama por nombre a ambas funciones. Ni el checkout ni el artefacto están en `sys.path`, y no se requieren módulos de Unmanic. Con una fixture MKV sintética y el TOML publicado se comprueba que cada callback apto consulta la CLI una vez y que datos de host, fixture y artefacto no cambian. Sin opt-in no hay procesos de consulta.
+
+Esto **no verifica el cargador real**: ni descubrimiento/instalación de plugins, validación de manifiestos por una versión de Unmanic, UI, recarga, orden o concurrencia de hooks, procesamiento de la cola, sustitución de salidas o publicación. La declaración de compatibilidad del manifiesto reproduce la forma de la fixture, no certifica compatibilidad con ninguna instalación. No se inició Unmanic ni se activó una integración real.
