@@ -7,8 +7,8 @@ repository.workspace = true
 description = "apsis coordinator: scan / reconcile / enqueue"
 
 [dependencies]
-apsis-common = { path = "../apsis-common" }
-apsis-engine = { path = "../apsis-engine" }
+apsis-common = { path = "../common" }
+apsis-engine = { path = "../engine" }
 async-nats = "0.42"
 futures = "0.3"
 metrics = "0.24"

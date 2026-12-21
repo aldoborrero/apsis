@@ -24,7 +24,7 @@
   `apsis-common`, `apsis-engine`). Keep workspace lints (`clippy::all` deny, pedantic warn).
 - [X] T002 [P] Add `nats-server` (JetStream) to `nix/devshell.nix` so integration tests and
   local runs have a broker; document the gate env var (`APSIS_TEST_NATS`) in the shell.
-- [X] T003 [P] Wire `tracing-subscriber` init helper in `crates/apsis-common/src/obs.rs`
+- [X] T003 [P] Wire `tracing-subscriber` init helper in `crates/common/src/obs.rs`
   (`init_tracing`, `RUST_LOG`-driven, no ANSI), called by both binaries. The
   `metrics-exporter-prometheus` init already lives per-binary (`install_metrics`).
 
@@ -34,25 +34,25 @@
 
 Everything below blocks all user stories.
 
-- [X] T004 [P] Define wire schemas in `crates/apsis-common/src/schema.rs`: `Job`,
+- [X] T004 [P] Define wire schemas in `crates/common/src/schema.rs`: `Job`,
   `StateEntry` (+ `Status` enum), `TranscodeResult` (+ `Outcome`), with serde + `schemars`;
   `Job.plan` is `apsis_engine::FilePlan`. Match [data-model.md](./data-model.md) exactly.
-- [X] T005 [P] Define config in `crates/apsis-common/src/config.rs`: `SchedulerConfig`
+- [X] T005 [P] Define config in `crates/common/src/config.rs`: `SchedulerConfig`
   (libraries + `[profiles]` = `apsis_engine::Profile` + `[reconcile]`), `WorkerConfig`
   (concurrency, `path_map`, ffmpeg/ffprobe paths, `[verify]`, `[[backend]]`), loaded via
   `figment` (file+env) with `garde` validation; **fail-fast** on invalid (FR-012).
 - [X] T006 [P] Define JetStream constants + idempotent provisioning in
-  `crates/apsis-common/src/nats.rs`: stream `APSIS_JOBS` (WorkQueue), subjects, KV bucket
+  `crates/common/src/nats.rs`: stream `APSIS_JOBS` (WorkQueue), subjects, KV bucket
   `transcode_state`, consumer `worker-local` config (`ack_wait`, `max_deliver`, `backoff`,
   `max_ack_pending`); `ensure_topology(&Context)` create-if-absent (contract §invariant 4).
 - [X] T007 Define the `Queue` + `StateStore` traits in
-  `crates/apsis-common/src/store.rs` (publish job / pull+ack / nak / term; KV get / CAS-put),
+  `crates/common/src/store.rs` (publish job / pull+ack / nak / term; KV get / CAS-put),
   with a NATS-backed impl **and** an in-memory fake for unit tests (needs T004, T006).
 - [X] T008 [P] `path_map` translation (coordinator path → local mount, longest-prefix) in
-  `crates/apsis-common/src/pathmap.rs` — identity on rhea; real on sirius (spec 003).
+  `crates/common/src/pathmap.rs` — identity on rhea; real on sirius (spec 003).
 - [X] T009 [P] `version_token(path) -> "mtime:size"` + `is_video(path)` helpers in
-  `crates/apsis-common/src/fsutil.rs`; unit-tested.
-- [X] T010 Re-export the public surface from `crates/apsis-common/src/lib.rs`; `cargo build`
+  `crates/common/src/fsutil.rs`; unit-tested.
+- [X] T010 Re-export the public surface from `crates/common/src/lib.rs`; `cargo build`
   the three crates green (needs T004–T009).
 
 **Checkpoint**: shared types compile; JetStream topology provisions against a dev server.
@@ -67,7 +67,7 @@ sample clip → the file is compliant + intact and the original is atomically re
 
 ### Implementation — `apsis-worker`
 
-- [X] T011 [US1] Worker skeleton in `crates/apsis-worker/src/main.rs`: load `WorkerConfig`,
+- [X] T011 [US1] Worker skeleton in `crates/worker/src/main.rs`: load `WorkerConfig`,
   connect NATS, `ensure_topology`, bind the `worker-local` pull consumer, `Semaphore` bound
   to `concurrency` (FR-010).
 - [X] T012 [US1] `run.rs`: build the ffmpeg command from `Job.plan` via
@@ -87,9 +87,9 @@ sample clip → the file is compliant + intact and the original is atomically re
 
 ### Tests (safety-critical)
 
-- [X] T017 [P] [US1] `crates/apsis-worker/tests/replace.rs`: verify-pass → original replaced,
+- [X] T017 [P] [US1] `crates/worker/tests/replace.rs`: verify-pass → original replaced,
   `stat` preserved; verify-**fail** → original byte-identical, temp gone (SC-001 safety half).
-- [X] T018 [P] [US1] `crates/apsis-worker/tests/fallback.rs`: a forced VAAPI failure falls
+- [X] T018 [P] [US1] `crates/worker/tests/fallback.rs`: a forced VAAPI failure falls
   back to CPU and still produces a valid, verified output (spec AS-3). Uses a `testsrc` clip.
 
 **Checkpoint**: publishing a job transcodes + safely replaces one file; MVP of the worker.
@@ -102,7 +102,7 @@ sample clip → the file is compliant + intact and the original is atomically re
 **Independent test**: reconcile a compliant library twice → 0 jobs; a mixed library →
 only non-compliant files queued.
 
-- [X] T019 [US2] Coordinator skeleton in `crates/apsis-coordinator/src/main.rs`: load
+- [X] T019 [US2] Coordinator skeleton in `crates/coordinator/src/main.rs`: load
   `SchedulerConfig`, connect NATS, `ensure_topology`, run the reconcile loop on
   `scan_interval`.
 - [X] T020 [P] [US2] `profile_match.rs`: longest-matching `Library.path` → profile (FR-003);
@@ -120,7 +120,7 @@ only non-compliant files queued.
 
 ### Tests
 
-- [X] T024 [P] [US2] `crates/apsis-coordinator/tests/idempotent.rs` (in-memory fakes): a
+- [X] T024 [P] [US2] `crates/coordinator/tests/idempotent.rs` (in-memory fakes): a
   compliant library → 0 jobs; running twice with no change → 0 both times; an unchanged file
   is **not** re-probed (assert the engine/probe is not called) (SC-002, FR-005).
 

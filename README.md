@@ -191,12 +191,13 @@ The full runbook — every field, env vars, metrics, and multi-host notes — is
 
 ```
 crates/
-├── apsis-engine        the transcode brain: probe → plan → ffmpeg command,
-│                       declarative Profile + CEL overrides (pure, no I/O)
-├── apsis-common        shared: config loaders, NATS/JetStream, job + state + control schema
-├── apsis-coordinator   the reconcile loop: scan → probe → plan → enqueue
-├── apsis-worker        the executor: claim → transcode → verify → atomic-replace
-└── apsis-web           the operator console: a Leptos projection of the NATS control surface
+├── cli/           the read-only apsis binary: inspect and plan (JSON v1)
+├── engine/        the transcode brain: probe → plan → ffmpeg command,
+│                  declarative Profile + CEL overrides (pure, no I/O)
+├── common/        shared: config loaders, NATS/JetStream, job + state + control schema
+├── coordinator/   the reconcile loop: scan → probe → plan → enqueue
+├── worker/        the executor: claim → transcode → verify → atomic-replace
+└── web/           the operator console: a Leptos projection of the NATS control surface
 
 docs/
 ├── design/rust-scheduler.md    architecture & settled decisions

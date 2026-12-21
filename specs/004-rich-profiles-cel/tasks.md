@@ -19,8 +19,8 @@ tree needed).
 
 ## Path conventions (this feature)
 
-- Profile schema + rule types + resolver: `crates/apsis-engine/src/`
-- Coordinator wiring: `crates/apsis-coordinator/src/reconcile.rs`
+- Profile schema + rule types + resolver: `crates/engine/src/`
+- Coordinator wiring: `crates/coordinator/src/reconcile.rs`
 - Tests: in-crate `#[cfg(test)]` in the same files + golden fixtures in `apsis-engine`.
 
 ---
@@ -29,7 +29,7 @@ tree needed).
 
 **Purpose**: dependency + build.
 
-- [ ] T001 Add `cel-interpreter` (MIT) to `crates/apsis-engine/Cargo.toml` `[dependencies]`;
+- [ ] T001 Add `cel-interpreter` (MIT) to `crates/engine/Cargo.toml` `[dependencies]`;
   confirm `cargo build -p apsis-engine` is green and `nix flake check` still passes. (research R1)
   **DEFERRED to the start of US2 (Phase 4)** — CEL isn't used until then; adding it now would
   be an unused dependency. US1 needs no CEL.
@@ -41,7 +41,7 @@ tree needed).
 **Purpose**: the shared types every story reads — probe fields the CEL context + skip-gates need,
 and the unified `Bitrate` type. **⚠️ No US work starts until this is done.**
 
-- [X] T002 [P] Extend `crates/apsis-engine/src/probe.rs`: added `StreamInfo.bitrate`,
+- [X] T002 [P] Extend `crates/engine/src/probe.rs`: added `StreamInfo.bitrate`,
   `bit_depth`, `forced` + parse from ffprobe JSON (`bit_rate`/`bits_per_raw_sample` strings,
   `disposition.forced`). `title`/`width`/`height`/`color_transfer`/`is_default` already existed.
   Test `parses_bitrate_bitdepth_forced`. (research R4)
@@ -85,18 +85,18 @@ with new fields plans correctly; existing `scheduler.toml` loads unchanged.
   (`MonoConfig`), `max_channels`, `normalize`; `SubtitleConfig` + `order`, `forced_only`,
   `extract`; `OutputConfig` + `conform`, `strip_metadata`, `keep_chapters`. Tests:
   `deserializes_spec004_coverage_fields`, `quality_mode_forms_and_rc_opts`.
-- [x] T009 [US1] `crates/apsis-engine/src/audio.rs` + `command.rs`: `transcode` (re-encode kept),
+- [x] T009 [US1] `crates/engine/src/audio.rs` + `command.rs`: `transcode` (re-encode kept),
   `add_mono` (from best kept source), `max_channels` done; `normalize` = single-pass `loudnorm`
   on encoded tracks only (a copy can't be filtered). Keep-≥1-audio failsafe already per-filter.
-- [~] T010 [US1] `crates/apsis-engine/src/subtitles.rs`: `forced_only` + `order` done.
+- [~] T010 [US1] `crates/engine/src/subtitles.rs`: `forced_only` + `order` done.
   **`extract` DEFERRED** — a sidecar `.srt` is a *second* ffmpeg output whose file lifecycle
   must interact with the worker's temp-write + atomic-replace, and image subs (PGS/VobSub) need
   OCR, not ffmpeg. Own increment/spec, not a command-layer tweak.
-- [x] T011 [US1] `crates/apsis-engine/src/plan.rs` + `command.rs`: skip-gates (`skip_if_*`),
+- [x] T011 [US1] `crates/engine/src/plan.rs` + `command.rs`: skip-gates (`skip_if_*`),
   `conform` (subtitles), `max_resolution` (per-backend `scale`/`scale_vaapi`, downscale-only,
   encode-only). **`crop` DEFERRED** — autocrop needs `cropdetect` (an analysis pass), which
   conflicts with single-pass (Principle III). audio-conform DEFERRED (codec ambiguity).
-- [x] T012 [US1] `crates/apsis-engine/src/command.rs`: preset, `scale` filters, audio encode,
+- [x] T012 [US1] `crates/engine/src/command.rs`: preset, `scale` filters, audio encode,
   metadata/chapters, `custom_args` last, `quality.mode` rc-opts, `Bitrate` audio args — all in
   the single command. (crop filter deferred with T011.)
 
@@ -126,11 +126,11 @@ applied only to the match; effective = base + overrides (ordered, last-write-win
   `Profile.rules` (TOML `rule`, default empty → back-compat). `SetValue(serde_json::Value)` keeps
   the raw value; literal-vs-CEL is decided by the resolver. Added `cel` 0.14 (renamed from the
   spec's `cel-interpreter`). Profile/Job drop `Eq`.
-- [x] T015 [US2] NEW `crates/apsis-engine/src/overrides.rs`: `build_context` (cel_context_version 1)
+- [x] T015 [US2] NEW `crates/engine/src/overrides.rs`: `build_context` (cel_context_version 1)
   + `resolve_effective_profile` via JSON round-trip (dotted-path `set`, last-write-wins, re-validate
   on deserialize). Type-directed literal-vs-CEL (string on string field = literal, else CEL);
   computing a string field via CEL is NOT expressible (documented). cel→JSON via the `json` feature.
-- [x] T016 [US2] `crates/apsis-coordinator/src/reconcile.rs`: resolve the effective profile between
+- [x] T016 [US2] `crates/coordinator/src/reconcile.rs`: resolve the effective profile between
   probe and `plan()`; effective profile feeds skip-gates AND `Job.profile_config` (worker never
   sees rules). No rules → fast path. **`duration`** now flows from the probe's `format.duration`
   (`-show_format`) into the CEL facts (`0.0` only when ffprobe omits it).

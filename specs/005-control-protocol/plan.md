@@ -57,21 +57,21 @@ specs/005-control-protocol/
 ### Source Code
 
 ```text
-crates/apsis-common/src/
+crates/common/src/
 ├── control.rs           # NEW: subject constants + message schemas (Pause/Cancel/StateControl/Progress)
 ├── schema.rs            # StateEntry gains `decision: Option<Decision>` (permissive type)
 └── nats.rs              # subject constants + (doc) subject-permission ACL
 
-crates/apsis-engine/src/
+crates/engine/src/
 ├── plan.rs              # `PlanOptions { force }`; emit a positive `SkipReason` on the FilePlan
 └── ...
 
-crates/apsis-worker/src/
+crates/worker/src/
 ├── worker.rs            # pause-gate before claim; cancel handler (child-kill); ack/term mapping
 ├── control.rs           # NEW: subscribe pause/cancel; publish progress
 └── ...
 
-crates/apsis-coordinator/src/
+crates/coordinator/src/
 ├── control.rs           # NEW: request/reply consumer for state ops, serialized with reconcile
 ├── reconcile.rs         # persist the decision; honor the on-disk ignore marker; `force` path
 └── main.rs              # own the pause KV key; wire the control consumer + audit metric
