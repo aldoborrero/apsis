@@ -54,6 +54,17 @@ pub struct VariantCoverage {
     pub unknown_role_subtitles: Vec<TrackUid>,
 }
 
+impl VariantCoverage {
+    fn finish(&mut self, unresolved_audio: &[TrackUid], unresolved_subtitles: &[TrackUid]) {
+        self.audio.finish(!unresolved_audio.is_empty());
+        let uncertain_role = !unresolved_subtitles.is_empty()
+            || !self.unknown_role_subtitles.is_empty()
+            || !self.special_subtitles.is_empty();
+        self.full_subtitles.finish(uncertain_role);
+        self.forced_subtitles.finish(uncertain_role);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewKind {
@@ -262,12 +273,7 @@ fn summarize(
         return Err(CoverageBlocker::IncompleteJoin);
     }
     for v in by_declared_variant.values_mut() {
-        v.audio.finish(!unresolved_audio.is_empty());
-        let uncertain_role = !unresolved_subtitles.is_empty()
-            || !v.unknown_role_subtitles.is_empty()
-            || !v.special_subtitles.is_empty();
-        v.full_subtitles.finish(uncertain_role);
-        v.forced_subtitles.finish(uncertain_role);
+        v.finish(&unresolved_audio, &unresolved_subtitles);
     }
     let review_groups = groups
         .into_iter()
@@ -709,7 +715,7 @@ mod tests {
                 protected: 2
             })
         );
-        assert!(review_groups.is_empty());
+        assert_eq!(review_groups, []);
     }
 
     #[test]

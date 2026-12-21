@@ -15,6 +15,11 @@ use tokio::process::Command;
 
 use crate::{Error, input, probe};
 
+// The writer prototype is deliberately absent from every non-test binary.
+#[cfg(test)]
+#[path = "copy_trial.rs"]
+mod copy_trial;
+
 const HEADER_MAX: usize = 4096;
 const FD: &str = "/proc/self/fd/0";
 
@@ -185,10 +190,22 @@ pub(super) async fn inspect(path: &Path, library: LibraryKind) -> Result<Value, 
         return Err(Error::Input);
     }
     let source = identity(&metadata);
-    let check = || validate(&source, &file, [path, &resolved]);
+    let inventory = inspect_pinned(&file, &source, || {
+        validate(&source, &file, [path, &resolved])
+    })
+    .await?;
+    Ok(report(inventory, library, name))
+}
+
+/// Shared read-only seam. Caller supplies the descriptor and rechecks its binding.
+async fn inspect_pinned(
+    file: &File,
+    source: &SourceIdentity,
+    check: impl Fn() -> Result<(), Error>,
+) -> Result<Inventory, Error> {
     check()?;
-    matroska(&file).ok_or(Error::MediaType)?;
-    let (mkv, _) = capture("mkvmerge", &["-J"], &file, 0).await?;
+    matroska(file).ok_or(Error::MediaType)?;
+    let (mkv, _) = capture("mkvmerge", &["--output-charset", "UTF-8", "-J"], file, 0).await?;
     let mkv = std::str::from_utf8(&mkv).map_err(|_| Error::MediaMetadata)?;
     check()?;
     let (ff, stderr) = capture(
@@ -207,7 +224,7 @@ pub(super) async fn inspect(path: &Path, library: LibraryKind) -> Result<Value, 
             "-show_chapters",
             "-i",
         ],
-        &file,
+        file,
         DIAGNOSTIC_MAX,
     )
     .await?;
@@ -217,12 +234,9 @@ pub(super) async fn inspect(path: &Path, library: LibraryKind) -> Result<Value, 
         return Err(Error::MediaFailed);
     }
     let inventory = inventory::build_inventory(
+        Capture { source, json: mkv },
         Capture {
-            source: &source,
-            json: mkv,
-        },
-        Capture {
-            source: &source,
+            source,
             json: std::str::from_utf8(&ff).map_err(|_| {
                 if mp3 {
                     Error::MediaFailed
@@ -248,11 +262,15 @@ pub(super) async fn inspect(path: &Path, library: LibraryKind) -> Result<Value, 
                 && s.ffprobe.0.get("codec_name").and_then(Value::as_str) == Some("mp3")
         });
         return Err(if inventory.blockers.is_empty() && has_mp3 {
-            Error::Mp3HeaderMissing(source)
+            Error::Mp3HeaderMissing(source.clone())
         } else {
             Error::MediaFailed
         });
     }
+    Ok(inventory)
+}
+
+fn report(inventory: Inventory, library: LibraryKind, name: &str) -> Value {
     let unknown_codec = unknown_stream_codec(&inventory);
     let labels = languages::analyze_languages(&inventory);
     let advice = policy::advise(&inventory, &labels, library);
@@ -265,5 +283,5 @@ pub(super) async fn inspect(path: &Path, library: LibraryKind) -> Result<Value, 
     if unknown_codec {
         result["probe_blocker"] = json!("unknown_stream_codec");
     }
-    Ok(result)
+    result
 }

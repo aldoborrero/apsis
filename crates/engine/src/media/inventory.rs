@@ -1633,7 +1633,7 @@ mod tests {
             f["streams"][0]["tags"]["language"] = json!(ff);
             let inv = observe(&m, &f);
             assert_eq!(inv.tracks[0].mapping, unique(8, 0), "{mk}/{ff}/{ietf:?}");
-            assert!(inv.blockers.is_empty());
+            assert_eq!(inv.blockers, []);
             let stored = &inv.tracks[0].mkvmerge.0["properties"];
             assert_eq!(stored["language"], mk);
             assert_eq!(
@@ -1680,7 +1680,7 @@ mod tests {
                 Mapping::Missing,
                 "{mk:?}/{ff:?}/{ietf:?}"
             );
-            assert!(!inv.blockers.is_empty());
+            assert_ne!(inv.blockers, []);
         }
     }
 

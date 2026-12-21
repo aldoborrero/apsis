@@ -93,7 +93,7 @@ Por ejemplo, `English / AAC / Stereo` puede sugerir `Inglés (AAC 2.0)` si los t
 
 En Linux se fija un descriptor de solo lectura y se comprueba que es regular. En los primeros 4096 bytes se recorre la cabecera EBML de talla finita: debe haber exactamente un hijo `DocType` con valor `matroska`. No basta que una cadena coincida, que el nombre acabe en `.mkv` o que ambas herramientas anuncien la familia Matroska/WebM. No es un validador de todo el EBML. Cada hijo recibe una copia del descriptor como stdin, **no** el stdin del usuario, y abre `/proc/self/fd/0`; requiere procfs. Se cotejan device, inode, tamaño, mtime y ctime del descriptor, la ruta original y la canonizada antes y entre capturas y al terminar los probes. Un cambio posterior siempre es posible. Ni este cotejo ni dos observaciones idénticas prueban igualdad de contenido.
 
-Se ejecutan, sin shell y en serie, `mkvmerge -J` y ffprobe con protocolos limitados a `file`, demuxer `matroska,webm` y `show_streams`, `show_format`, `show_chapters`. Se presupone un `PATH` de herramientas fiables (incluidas en el paquete Nix); los hijos no heredan variables de informes u opciones. El runner común limita cada hijo a 30 s, 8 MiB stdout y 64 KiB stderr; drena las dos tuberías y recoge el hijo directo. No hay reintentos, volcado de diagnósticos ni extracción. Para producir un resultado se exige salida 0 sin stderr de ambos hijos. Esto no es un sandbox de decodificadores hostiles ni limita todo el cálculo del motor.
+Se ejecutan, sin shell y en serie, `mkvmerge --output-charset UTF-8 -J` (JSON íntegro incluso con títulos no ASCII bajo `LC_ALL=C`; una respuesta truncada no es válida aunque el hijo salga con 0) y ffprobe con protocolos limitados a `file`, demuxer `matroska,webm` y `show_streams`, `show_format`, `show_chapters`. Se presupone un `PATH` de herramientas fiables (incluidas en el paquete Nix); los hijos no heredan variables de informes u opciones. El runner común limita cada hijo a 30 s, 8 MiB stdout y 64 KiB stderr; drena las dos tuberías y recoge el hijo directo. No hay reintentos, volcado de diagnósticos ni extracción. Para producir un resultado se exige salida 0 sin stderr de ambos hijos. Esto no es un sandbox de decodificadores hostiles ni limita todo el cálculo del motor.
 
 Errores del modo: `usage`/2 por gramática; `input`/3 por ruta; salida 5 con `media_type` por cabecera/familia fuera del ámbito, `source_changed` por identidad inestable, `media_metadata` por metadatos inválidos/prohibidos, `media_unavailable`, `media_failed`, `media_limit` o `media_timeout` por fallo de lanzamiento/proceso, exceso o plazo. Ninguno incluye inventario parcial ni contenido libre del diagnóstico. Dos observaciones aditivas y acotadas permiten distinguir un bloqueo conocido:
 
@@ -103,6 +103,39 @@ Errores del modo: `usage`/2 por gramática; `input`/3 por ruta; salida 5 con `me
 | `result.probe_blocker:"unknown_stream_codec"` | Exit 0, `ok:true`, política bloqueada. Proyección de `missing_evidence` del códec de un stream, no de un adjunto o portada. Se conservan manifiesto, etiquetas, política, cobertura y sus bloqueos; no se cuentan streams a partir de este código por archivo. |
 
 Un cliente v1 anterior puede seguir ignorando estas claves y `result.coverage`. Un adaptador que almacene los motivos debe validar primero el sobre, el resultado ordinario (cuando exista), la identidad y la estabilidad final del descriptor y de las rutas. `media_type` conserva su significado. Unmanic registra `media_limit` y `media_timeout` como errores distintos de sus propios `cli_limit` y `cli_timeout`; ninguno se reutiliza como acierto de caché. No hay un segundo intento en la misma invocación ni se analiza el texto de diagnóstico en el cliente.
+
+## Ensayo opt-in de preservación (Linux, solo `cfg(test)`)
+
+No hay comando de escritura. El ensayo fabrica un MKV breve (audio FLAC `es-MX` y SRT forzado `en-GB`), solicita el nombre exacto de un UID de audio y usa `mkvpropedit` **solo sobre una copia**. La entrada fijada exige un único enlace; la copia privada independiente se crea con `O_TMPFILE | O_EXCL`, sin nombre. No hay destino de instalación. Se requieren procfs, `/tmp` local con `O_TMPFILE` y herramientas de confianza; el binario de test toma los directorios del escritor al **compilar**, no del solicitante. En un entorno de desarrollo offline con Fenix y el vendor preparados:
+
+```sh
+export APSIS_TEST_MKVTOOLNIX_BIN="$(dirname "$(command -v mkvpropedit)")"
+export APSIS_TEST_FFMPEG_BIN="$(dirname "$(command -v ffmpeg)")"
+export APSIS_TEST_UTIL_LINUX_BIN="$(dirname "$(command -v prlimit)")"
+# PATH debe resolver también mkvmerge, ffprobe y sha256sum a herramientas fiables.
+cargo test --offline --locked -j3 -p apsis-cli --bin apsis copy_trial -- --include-ignored --test-threads=1
+cargo test --offline --locked -j3 -p apsis-engine --test validate_copy -- --ignored --test-threads=1
+```
+
+La prueba conjunta recaptura la copia con el mismo lector que la fuente. `validate_copy` exige las diferencias de metadatos exactas, igualdad del contenido EBML protegido y la misma proyección de autorización antes y después: primero la edición solicitada, luego cero cambios **para esa solicitud**, no cero consejos en todo el archivo. Una pista vetada o una captura insuficiente nunca equivalen a cero cambios. Se comprueba que un byte cambiado en un paquete de subtítulo invalida incluso una captura nueva y que el hash de la fuente no cambia. El éxito describe únicamente esos descriptores en ese instante. No certifica reproducción, decodificación, un remux ni permiso para publicar.
+
+La prueba de contrato del motor incluye una fixture distinta, con ASS/PGS, vídeo, adjunto y capítulo. Completa la construcción del vídeo con el editor antes de fijar la fuente para estabilizar anchuras de enteros. Una reserialización no autorizada, aunque parezca equivalente en los probes, sigue vetada. El techo común ordinario de entrada, salida y validación sigue siendo **16 MiB por archivo**. El único verificador recorre rangos de los dos descriptores con dos buffers de 16 KiB, sin cargar los archivos completos. Conserva las cotas por elemento y los vetos de estructura, contenido, manifiesto y reproyección. Las simulaciones de recuperación usan ese mismo verificador. El editor recibe su selección tipada a través de un segundo inodo anónimo de opciones: ni nombre ni UID viajan en la línea de comandos observable. Si el entorno no admite estos FD, no hay alternativa por ruta.
+
+La [receta de laboratorio 6.3](../lab/copy63/README.md) describe la admisión sin escritura y el ensayo manual sobre una copia privada previamente autorizada. Solo existen en un snapshot de compilación de pruebas, no en la CLI ni en los tests ordinarios. No elevar límites del producto ni confundir esta comprobación con autorización de un piloto o publicación.
+
+### Recuperación del ensayo: descartar y repetir, no restaurar ni publicar
+
+Con el entorno anterior y GNU `tee` fiable en `PATH`, los casos de recuperación se pueden ejecutar por separado:
+
+```sh
+cargo test --offline --locked -j3 -p apsis-cli --bin apsis 'copy_trial::tests::recovery::' -- --ignored --nocapture --test-threads=1
+```
+
+- **Falta de espacio simulada:** el destino anónimo acepta siete bytes y la siguiente operación del ensayo devuelve `ENOSPC` inyectado. El constructor no entrega ningún descriptor. No se llena ningún sistema de archivos ni se alteran cuotas.
+- **Interrupción:** un hijo `tee` de la prueba añade un byte a una candidata anónima ya editada. Tras recibir confirmación por tubería y leer ese byte, la prueba mata y espera **solo a ese hijo**. La candidata queda invalidada y se descarta. Esto simula un escritor parcial, no mata al editor real ni a un grupo.
+- **Concurrencia y sustitución:** dos ensayos sobre la misma fuente obtienen inodos anónimos distintos y verifican ambos. Sustituir el descriptor de uno por el del otro impide verificar el primero; el segundo sigue siendo válido. No hay un nombre de salida por el que competir.
+
+Cada caso vuelve a abrir la fuente sintética, comprueba identidad y SHA-256, solicita la edición de nuevo y verifica la nueva copia. La prueba comprueba también los nombres del directorio privado, la desaparición de los descriptores de las candidatas descartadas en el proceso de prueba y la limpieza final de la fixture. No busca residuos en directorios ajenos. No hay diario, reanudación de copias parciales ni reemplazo. No se han simulado un apagado, un fallo físico ni la muerte del dueño del directorio durante su creación; estos resultados no demuestran durabilidad ni rollback de producción.
 
 ## Qué comprueban las pruebas
 

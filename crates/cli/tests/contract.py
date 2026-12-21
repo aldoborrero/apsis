@@ -217,7 +217,7 @@ with open(os.environ['LOG'], 'a') as log:
                               ("sys.stderr.write('private')", "media_failed"),
                               ("sys.exit(1)", "media_failed")]:
             mkv.write_text(f"#!{sys.executable}\nimport os,sys\n"
-                           "assert sys.argv[1:] == ['-J','/proc/self/fd/0']\n"
+                           "assert sys.argv[1:] == ['--output-charset','UTF-8','-J','/proc/self/fd/0']\n"
                            "assert 'FFREPORT' not in os.environ and 'LOG' not in os.environ\n" + script)
             mkv.chmod(0o700)
             self.advanced(error=error, exit=5)
@@ -240,6 +240,9 @@ with open(os.environ['LOG'], 'a') as log:
         self.assertEqual(set(r['policy']['result']), {'status','blockers'})
         self.assertEqual(r['policy']['result']['status'], 'blocked')
         self.assertEqual(r['coverage']['result'], {'status':'blocked', 'reason':'upstream_blocked'})
+        output('mkvmerge', '{"tracks":[{"properties":{"track_name":"')  # truncated string, exit 0
+        self.advanced(error='media_metadata', exit=5)
+        output('mkvmerge', json.dumps(mkv))
         for raw in ['{', json.dumps(ff | {'packets': []}), '{"streams":[],"streams":[]}']:
             output('ffprobe', raw)
             self.advanced(error='media_metadata', exit=5)
@@ -283,6 +286,11 @@ with open(os.environ['LOG'], 'a') as log:
         self.assertEqual(self.call('inspect','disguised.mkv')['video']['codec'], 'vp9')
         generate(['ffmpeg','-nostdin','-v','error','-f','lavfi','-i','anullsrc=r=8000:cl=mono',
                   '-t','0.1','-threads','1','-c:a','flac','a.flac'])
+        title = 'Español · 日本語'
+        generate(['mkvmerge', '--command-line-charset', 'UTF-8', '-q', '-o', 'unicode.mkv',
+                  '--track-name', '0:'+title, 'a.flac'])
+        unicode_track, = self.advanced(self.root / 'unicode.mkv')['manifest']['inventory']['tracks']
+        self.assertEqual(json.loads(unicode_track['mkvmerge'])['properties']['track_name'], title)
         (self.root/'t.srt').write_text('1\n00:00:00,000 --> 00:00:00,500\nX\n')
         flags = ['--'+k+'-flag' for k in ['hearing-impaired','visual-impaired','text-descriptions','original','commentary']]
         for explicit in [False, True]:
