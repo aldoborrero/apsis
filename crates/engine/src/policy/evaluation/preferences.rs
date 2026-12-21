@@ -1,7 +1,7 @@
 use super::cel::Fact;
-use super::{Advisory, BoundFacts, ExplainV1, ResolvedProfile, Scope};
+use super::{Advisory, BoundFacts, DecisionLog, ResolvedProfile, Scope};
 
-fn coverage(p: &ResolvedProfile, facts: &BoundFacts, out: &mut Advisory, trace: &mut ExplainV1) {
+fn coverage(p: &ResolvedProfile, facts: &BoundFacts, out: &mut Advisory, trace: &mut DecisionLog) {
     let mut unresolved_audio = vec![];
     let mut unresolved_subtitles = vec![];
     let mut bare = std::collections::BTreeMap::<_, Vec<_>>::new();
@@ -64,7 +64,7 @@ pub(super) fn project(
     p: &ResolvedProfile,
     facts: &BoundFacts,
     out: &mut Advisory,
-    trace: &mut ExplainV1,
+    trace: &mut DecisionLog,
     veto: &std::collections::BTreeSet<Option<crate::media::model::TrackUid>>,
 ) {
     coverage(p, facts, out, trace);

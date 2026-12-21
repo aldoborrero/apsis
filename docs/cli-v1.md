@@ -2,7 +2,7 @@
 
 `inspect` describe **lo que ve el motor** en un archivo. `plan` contesta **qué decidiría el planificador legacy** para ese archivo y un perfil explícito. Ambos son de solo lectura. Ni un resultado `noop` ni una acción `copy` certifican que sea seguro transformar el archivo. Esta especificación define la interfaz a implementar; no describe un escritor ni el protocolo distribuido.
 
-Para consultar el documento de políticas nuevo, véase [`apsis policy validate` y `apsis policy explain`](unmanic-policy.md#interfaz-cli-de-consulta). Son comandos independientes; `plan` no consume ese documento.
+Para el documento de políticas nuevo véase [`apsis policy validate`, `explain` y `plan`](unmanic-policy.md#interfaz-cli-de-consulta). `apsis policy plan --library` vincula el objetivo a UIDs; `apsis plan --profile` es la consulta histórica, no consume ese documento ni actúa de fallback.
 
 ## Invocación
 

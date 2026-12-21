@@ -241,6 +241,104 @@ fn explanation_is_exact_engine_wire_for_one_pair_on_the_checked_inode() {
 }
 
 #[test]
+fn plan_is_one_pair_on_the_checked_inode_and_never_a_job() {
+    let fx = Fixture::new();
+    let mut args = EXPLAIN.to_vec();
+    args[0] = "plan";
+    let bytes = fs::read(fx.0.join(MEDIA)).unwrap();
+    let m = fs::metadata(fx.0.join(MEDIA)).unwrap();
+    let ns = |s, n| i128::from(s) * 1_000_000_000 + i128::from(n);
+    let source = SourceIdentity {
+        device: m.dev(),
+        inode: m.ino(),
+        size: m.len(),
+        mtime_ns: ns(m.mtime(), m.mtime_nsec()),
+        ctime_ns: ns(m.ctime(), m.ctime_nsec()),
+    };
+    let compiled = policy::compile_policy(CONFIG.as_bytes()).unwrap();
+    let expected = compiled
+        .plan_captures(
+            &"kids".to_owned().try_into().unwrap(),
+            Capture {
+                source: &source,
+                json: MKV,
+            },
+            Capture {
+                source: &source,
+                json: FF,
+            },
+        )
+        .unwrap();
+    let (wire, resp) = fx.run(&args, 0);
+    assert!(wire.contains(&serde_json::to_string(expected.report()).unwrap()));
+    let r = &resp["result"];
+    assert_eq!(r["status"], "review");
+    assert_eq!(r["plan_version"], 1);
+    assert!(r["operation"].is_null());
+    assert_eq!(r["capability"], "unverified");
+    for key in [
+        "output",
+        "targets",
+        "explanation",
+        "source_probe",
+        "argv",
+        "apply",
+        "command",
+        "titles",
+    ] {
+        assert!(r.get(key).is_none());
+    }
+    assert_eq!(fx.calls(), "mkvmerge\nffprobe\n");
+    let mut extra = args.clone();
+    extra.insert(1, "--apply");
+    assert_eq!(fx.run(&extra, 2).1["error"]["code"], "usage");
+    let mut unknown = args.clone();
+    unknown[4] = "missing";
+    assert_eq!(fx.run(&unknown, 4).1["error"]["code"], "unknown_library");
+    assert_eq!(fx.calls(), "mkvmerge\nffprobe\n");
+    fx.config("policy_version=1\n[libraries]\nkids='p'\n[profiles.p]\n");
+    assert_eq!(fx.run(&args, 0).1["result"]["operation"], "noop");
+    fx.tool(
+        "mkvmerge",
+        &MKV.replace("\"warnings\":[]", "\"warnings\":[\"PRIVATE_WARNING\"]"),
+        "",
+    );
+    let blocked = &fx.run(&args, 0).1["result"];
+    assert_eq!(blocked["status"], "blocked");
+    assert!(blocked["operation"].is_null());
+    assert_eq!(blocked["reasons"], json!([]));
+    assert_eq!(fx.calls(), "mkvmerge\nffprobe\n".repeat(3));
+    assert_eq!(fs::read(fx.0.join(MEDIA)).unwrap(), bytes);
+    assert_eq!(
+        fs::metadata(fx.0.join(MEDIA)).unwrap().ctime_nsec(),
+        m.ctime_nsec()
+    );
+    fx.tool("ffprobe", FF, "printf PRIVATE_DIAG >&2");
+    assert_eq!(fx.run(&args, 5).1["error"]["code"], "media_failed");
+}
+
+#[test]
+fn opt_in_codec_drift_reports_review_on_one_probe_pair() {
+    let fx = Fixture::new();
+    let mut m: Value = serde_json::from_str(MKV).unwrap();
+    let mut f: Value = serde_json::from_str(FF).unwrap();
+    m["tracks"][0]["properties"] = json!({"uid":9_007_199_254_740_993_u64,"codec_id":"V_AV1","enabled_track":true,"default_track":true,"forced_track":false,"flag_commentary":false,"flag_original":false,"flag_hearing_impaired":false,"flag_visual_impaired":false,"flag_text_descriptions":false,"color_transfer_characteristics":1});
+    f["streams"][0]["disposition"] = json!({"default":1,"forced":0,"comment":0,"original":0,"captions":0,"hearing_impaired":0,"visual_impaired":0,"descriptions":0,"attached_pic":0,"dub":0,"lyrics":0,"karaoke":0});
+    fx.tool("mkvmerge", &m.to_string(), "");
+    fx.tool("ffprobe", &f.to_string(), "");
+    fx.config("policy_version=1\n[libraries]\nkids='p'\n[profiles.p]\nvideo={kind='encode_if_needed',codec='hevc',skip_codecs=[]}");
+    let mut args = EXPLAIN.to_vec();
+    args[0] = "plan";
+    let (wire, resp) = fx.run(&args, 0);
+    let report = &resp["result"];
+    assert_eq!(report["operation"], "transcode");
+    assert_eq!(report["status"], "review");
+    assert_eq!(report["reasons"][0]["uid"], "9007199254740993");
+    assert!(!wire.contains("hevc") && !wire.contains("av1"));
+    assert_eq!(fx.calls(), "mkvmerge\nffprobe\n");
+}
+
+#[test]
 fn instability_bad_header_and_diagnostics_are_terminal_and_redacted() {
     for (tool, stdout, expected_calls) in [
         ("mkvmerge", MKV, "mkvmerge\n"),

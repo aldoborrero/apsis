@@ -50,7 +50,7 @@ impl Error {
             Self::PolicyUsage => (
                 2,
                 "usage",
-                "Expected policy validate --config FILE or policy explain --config FILE --library ID [--] MEDIA.",
+                "Expected policy validate --config FILE or policy explain|plan --config FILE --library ID [--] MEDIA.",
             ),
             Self::PolicyRead => (4, "policy_read", "Cannot read a local regular policy file."),
             Self::PolicyConfig(_) => (4, "policy_invalid", "Invalid policy document."),

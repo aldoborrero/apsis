@@ -64,7 +64,17 @@ pub(super) fn document(input: &str) -> Result<Document, StructureError> {
     let b: Body = root.try_into().map_err(|_| invalid("document"))?;
     // Serde normally accepts positional arrays for structs, and single-entry
     // maps for unit enums. Neither is an alternative spelling in policy TOML.
-    let profiles = entries(b.profiles, "profiles", 64, Value::is_table)?;
+    let profiles = entries(b.profiles, "profiles", 64, |v| {
+        v.is_table()
+            && v.get("video").is_none_or(|video| {
+                video.is_table()
+                    && video.get("kind").is_some_and(Value::is_str)
+                    && video.get("codec").is_none_or(Value::is_str)
+                    && video.get("skip_codecs").is_none_or(|xs| {
+                        xs.as_array().is_some_and(|xs| xs.iter().all(Value::is_str))
+                    })
+            })
+    })?;
     let libraries = entries(b.libraries, "libraries", 64, Value::is_str)?;
     let templates = entries(b.templates, "templates", 64, |v| {
         v.is_table() && v.get("scope").is_some_and(Value::is_str)

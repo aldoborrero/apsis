@@ -193,10 +193,47 @@ impl RuleDef {
     }
 }
 
+/// Exact ffprobe spelling from the inventory's Matroska video codec crosswalk.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct InputVideoCodec(pub(crate) &'static str);
+
+impl InputVideoCodec {
+    pub(crate) fn observed(name: &str) -> Option<Self> {
+        crate::media::inventory::VIDEO_CODEC_IDS
+            .iter()
+            .find(|&&(_, n)| n == name)
+            .map(|&(_, n)| Self(n))
+    }
+}
+impl<'de> Deserialize<'de> for InputVideoCodec {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Self::observed(&String::deserialize(d)?)
+            .ok_or_else(|| serde::de::Error::custom("unknown video codec"))
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum VideoPreference {
+    Preserve {},
+    EncodeIfNeeded {
+        codec: crate::config::VideoCodec,
+        skip_codecs: Vec<InputVideoCodec>,
+    },
+}
+
+impl Default for VideoPreference {
+    fn default() -> Self {
+        Self::Preserve {}
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProfileDef {
     pub extends: Option<ProfileId>,
+    pub reorder_audio: Option<bool>,
+    pub video: Option<VideoPreference>,
     pub audio_order: Option<Vec<Tag>>,
     pub subtitle_order: Option<Vec<Tag>>,
     pub outside_subtitle_review: Option<Vec<BaseTag>>,
@@ -218,6 +255,8 @@ pub struct Sourced<T> {
 pub struct ResolvedProfile {
     /// Root to leaf, inclusive.
     pub lineage: Vec<ProfileId>,
+    pub reorder_audio: Sourced<bool>,
+    pub video: Sourced<VideoPreference>,
     pub audio_order: Sourced<Vec<Tag>>,
     pub subtitle_order: Sourced<Vec<Tag>>,
     pub outside_subtitle_review: Sourced<Vec<BaseTag>>,

@@ -1,8 +1,9 @@
 //! Compile once and evaluate only immutable facts. Neither an evaluation nor
-//! its redacted explanation can be converted to an operation by this module.
+//! its redacted explanation is an executable plan.
 mod bind;
 mod decide;
 mod preferences;
+pub(crate) use bind::source_id;
 pub use bind::{BoundFacts, bind_facts};
 
 use super::{
@@ -94,7 +95,9 @@ impl CompiledPolicy {
             Ok(bound) => self.evaluate(id, &bound),
             Err(e) => {
                 let source = (mkv.source == ff.source).then(|| bind::source_id(mkv.source));
-                Ok(self.header(id, p, source.as_deref()).finish(Err(e)))
+                Ok(self
+                    .header(id, p, source.as_deref())
+                    .finish(Err(e), DecisionLog::default()))
             }
         }
     }
@@ -104,9 +107,11 @@ impl CompiledPolicy {
         facts: &BoundFacts,
     ) -> Result<Evaluation, UnknownLibrary> {
         let profile = self.resolve(id)?;
-        let mut trace = self.header(id, profile, Some(&facts.source));
-        let result = decide::evaluate(self, profile, &self.doc.libraries()[id], facts, &mut trace);
-        Ok(trace.finish(result))
+        let mut log = DecisionLog::default();
+        let result = decide::evaluate(self, profile, &self.doc.libraries()[id], facts, &mut log);
+        Ok(self
+            .header(id, profile, Some(&facts.source))
+            .finish(result, log))
     }
     fn header(&self, id: &LibraryId, p: &ResolvedProfile, source: Option<&str>) -> ExplainV1 {
         let origin = |id: &Option<ProfileId>| id.as_ref().map(|s| s.as_str().to_owned());
@@ -150,6 +155,8 @@ impl CompiledPolicy {
 /// redacted serialization. Rankings describe retained subjects, not selectors.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Advisory {
+    /// Typed evaluator cautions; consumers never need to interpret explain rows.
+    pub reviews: BTreeSet<Review>,
     pub titles: BTreeMap<TrackUid, String>,
     pub prefer_preserve: BTreeSet<TrackUid>,
     pub audio_ranking: Vec<TrackUid>,
@@ -159,13 +166,16 @@ pub struct Advisory {
 }
 #[derive(Debug)]
 pub struct Evaluation {
-    advisory: Option<Advisory>,
+    decision: Result<Advisory, BlockCode>,
     trace: ExplainV1,
 }
 impl Evaluation {
     #[must_use]
     pub fn advisory(&self) -> Option<&Advisory> {
-        self.advisory.as_ref()
+        self.decision.as_ref().ok()
+    }
+    pub(crate) fn into_decision(self) -> Result<Advisory, BlockCode> {
+        self.decision
     }
     #[must_use]
     pub fn explanation(&self) -> &ExplainV1 {
@@ -218,7 +228,7 @@ impl TraceLimits {
         field_bytes: cel::MAX_FIELD_BYTES,
     };
 }
-#[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Review {
     pub scope: Scope,
     pub uid: Option<TrackUid>,
@@ -243,7 +253,13 @@ pub struct FactRead {
     pub provenance: &'static str,
     pub quality: &'static str,
 }
-impl ExplainV1 {
+#[derive(Default)]
+struct DecisionLog {
+    rows: Vec<DecisionRow>,
+    reviews: BTreeSet<Review>,
+    cost: Option<Cost>,
+}
+impl DecisionLog {
     fn review(
         &mut self,
         scope: Scope,
@@ -258,18 +274,21 @@ impl ExplainV1 {
             reason,
         });
     }
+}
+impl ExplainV1 {
     fn blocked(&mut self, code: BlockCode) {
         self.blocker = Some(code);
         self.status = "blocked";
     }
-    fn finish(mut self, result: Result<Advisory, BlockCode>) -> Evaluation {
-        let mut advisory = match result {
-            Ok(a) => Some(a),
-            Err(e) => {
-                self.blocked(e);
-                None
-            }
-        };
+    fn finish(mut self, mut decision: Result<Advisory, BlockCode>, log: DecisionLog) -> Evaluation {
+        self.rows = log.rows;
+        self.cost = log.cost;
+        if let Ok(ref mut a) = decision {
+            a.reviews.clone_from(&log.reviews);
+        } else if let Err(code) = decision {
+            self.blocked(code);
+        }
+        self.reviews = log.reviews;
         self.rows.sort_by(|a, b| {
             (a.scope, a.uid, a.field, b.priority, &a.rule)
                 .cmp(&(b.scope, b.uid, b.field, a.priority, &b.rule))
@@ -283,14 +302,14 @@ impl ExplainV1 {
                 self.blocked(BlockCode::LimitExceeded(Limit::TraceBytes));
                 self.rows.clear();
                 self.reviews.clear();
-                advisory = None;
+                decision = Err(BlockCode::LimitExceeded(Limit::TraceBytes));
             } else if bytes == self.trace_bytes {
                 break;
             }
             self.trace_bytes = bytes;
         }
         Evaluation {
-            advisory,
+            decision,
             trace: self,
         }
     }

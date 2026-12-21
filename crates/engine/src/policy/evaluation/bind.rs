@@ -1,5 +1,6 @@
 //! The public boundary takes paired captures, not a deserializable assertion of
 //! UID mappings. Source stat equality is checked before observing either capture.
+mod planning;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
@@ -24,7 +25,8 @@ use crate::policy::{
 };
 
 pub struct BoundFacts {
-    pub(super) source: String,
+    pub(crate) planning: crate::plan::policy::PlanEvidence,
+    pub(crate) source: String,
     pub(super) container: Fact<&'static str>,
     pub(super) rows: BTreeMap<TrackUid, Row>,
     pub(super) incumbents: Vec<(Option<TrackUid>, String)>,
@@ -333,7 +335,7 @@ fn read_row(
         role: Fact::Missing,
         height: number("height"),
         range: match f.get("color_transfer").and_then(Value::as_str) {
-            Some("smpte2084" | "arib-std-b67") => Fact::Known("hdr"),
+            Some(t) if crate::probe::hdr_transfer(t) => Fact::Known("hdr"),
             _ => Fact::Missing,
         },
         current: names.first().cloned().unwrap_or_default(),
@@ -399,7 +401,7 @@ fn read_row(
     };
     row
 }
-pub(super) fn source_id(id: &crate::media::model::SourceIdentity) -> String {
+pub(crate) fn source_id(id: &crate::media::model::SourceIdentity) -> String {
     let mut hash = Sha256::new();
     hash.update(b"apsis:source-stat:v1\0");
     hash.update(id.device.to_be_bytes());
@@ -495,6 +497,7 @@ fn bind_inventory(inv: &Inventory) -> Result<BoundFacts, BlockCode> {
         Fact::Missing
     };
     Ok(BoundFacts {
+        planning: planning::project(inv, &view, &rows, &names)?,
         source: source_id(&inv.source),
         container,
         rows,

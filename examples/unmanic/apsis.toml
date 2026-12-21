@@ -64,6 +64,9 @@ action = { kind = "use_title", template = "sub_language" }
 
 # El orden es una preferencia entre pistas conservadas, no una lista de admisión.
 [profiles.base]
+# Fijar objetivos por separado. El ranking no activa remux; tampoco los rótulos activan encode.
+reorder_audio = false
+video = { kind = "preserve" }
 audio_order = ["es-ES", "en", "es-419", "es-MX"]
 subtitle_order = ["es-ES", "en", "es-419", "es-MX"]
 outside_subtitle_review = []

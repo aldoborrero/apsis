@@ -46,14 +46,18 @@ pub struct Probe {
     pub duration: f64,
 }
 
+/// Positive transfer observation only. A negative result is not proof of SDR.
+pub(crate) fn hdr_transfer(transfer: &str) -> bool {
+    matches!(transfer, "smpte2084" | "arib-std-b67")
+}
+
 impl Probe {
     /// HDR iff the video stream's colour transfer is PQ or HLG.
     #[must_use]
     pub fn is_hdr(&self) -> bool {
-        match &self.video {
-            Some(v) => matches!(v.color_transfer.as_str(), "smpte2084" | "arib-std-b67"),
-            None => false,
-        }
+        self.video
+            .as_ref()
+            .is_some_and(|v| hdr_transfer(&v.color_transfer))
     }
 }
 

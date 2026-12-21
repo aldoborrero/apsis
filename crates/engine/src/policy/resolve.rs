@@ -190,6 +190,20 @@ fn overlay(
             at("rules"),
         ));
     }
+    if let Some(v) = d.reorder_audio {
+        p.reorder_audio.set(v, id);
+    }
+    if let Some(v) = &d.video {
+        if let super::VideoPreference::EncodeIfNeeded { skip_codecs, .. } = v
+            && skip_codecs.iter().collect::<BTreeSet<_>>().len() != skip_codecs.len()
+        {
+            return Err(StructureError::new(
+                ErrorCode::Duplicate,
+                at("video.skip_codecs"),
+            ));
+        }
+        p.video.set(v.clone(), id);
+    }
     if let Some(v) = d.prefer_original_audio {
         p.prefer_original_audio.set(v, id);
     }

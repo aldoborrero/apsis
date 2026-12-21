@@ -1,6 +1,6 @@
 use super::cel::{Fact, Field, Truth, Unknown};
 use super::{
-    Advisory, BlockCode, BoundFacts, CompiledPolicy, DecisionRow, ExplainV1, FactRead, ProfileId,
+    Advisory, BlockCode, BoundFacts, CompiledPolicy, DecisionLog, DecisionRow, FactRead, ProfileId,
     ResolvedProfile, Scope, TrackUid, cel, preferences,
 };
 use crate::policy::{
@@ -96,7 +96,7 @@ fn update(row: &mut DecisionRow, resolution: &'static str, reason: &'static str)
     row.resolution = resolution;
     row.reason = reason;
 }
-fn base(trace: &mut ExplainV1, scope: Scope, uid: TrackUid, field: &'static str) -> usize {
+fn base(trace: &mut DecisionLog, scope: Scope, uid: TrackUid, field: &'static str) -> usize {
     let i = trace.rows.len();
     trace.rows.push(DecisionRow {
         scope,
@@ -116,7 +116,7 @@ pub(super) fn evaluate(
     p: &ResolvedProfile,
     id: &ProfileId,
     facts: &BoundFacts,
-    trace: &mut ExplainV1,
+    trace: &mut DecisionLog,
 ) -> Result<Advisory, BlockCode> {
     let tracks: Vec<_> = facts
         .rows
@@ -156,7 +156,7 @@ struct Batch<'a> {
 fn gather<'a>(
     policy: &'a CompiledPolicy,
     report: cel::PredicateReport<'_>,
-    trace: &mut ExplainV1,
+    trace: &mut DecisionLog,
     veto: &mut Veto,
 ) -> Result<Groups<'a>, BlockCode> {
     let mut groups = Groups::new();
@@ -222,7 +222,7 @@ fn gather<'a>(
 fn select<'a>(
     groups: &Groups<'a>,
     veto: &mut Veto,
-    trace: &mut ExplainV1,
+    trace: &mut DecisionLog,
 ) -> Result<Selected<'a>, BlockCode> {
     let mut selected = BTreeMap::new();
     let mut conflict = false;
@@ -300,7 +300,7 @@ fn prepare<'a>(
     groups: &Groups<'_>,
     mut veto: Veto,
     out: &mut Advisory,
-    trace: &mut ExplainV1,
+    trace: &mut DecisionLog,
 ) -> Batch<'a> {
     let mut batch = Batch::default();
     let file_veto = veto.contains(&None);
@@ -431,7 +431,7 @@ fn render(
     facts: &BoundFacts,
     batch: &Batch<'_>,
     out: &mut Advisory,
-    trace: &mut ExplainV1,
+    trace: &mut DecisionLog,
 ) -> Result<(), BlockCode> {
     let incumbents = facts
         .incumbents

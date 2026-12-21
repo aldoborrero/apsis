@@ -71,11 +71,16 @@ def smoke(root):
         for rule in ("hdr", "full_language_only"):
             assert any(row["rule"] == rule and row["predicate"] == "indeterminate"
                        for row in e["rows"]), (library, rule, e)
+        plan = query(root, "plan", "--config", POLICY, "--library", library, "--", media)
+        assert plan["plan_version"] == 1 and plan["status"] == "review", plan
+        assert plan["operation"] is None and plan["capability"] == "unverified", plan
+        assert plan["source"] == e["source"] and plan["revision"] == valid["revision"]
+        assert plan["library"] == plan["profile"] == library and plan["reviews"] == e["reviews"]
         print(json.dumps({"library": library, "status": result["status"], "revision": e["revision"],
                           "rows": len(e["rows"]), "reviews": len(e["reviews"]),
                           "trace_bytes": e["trace_bytes"]}, separators=(",", ":")))
     assert len(sources) == 1 and fingerprint() == before and set(root.iterdir()) == names
-    print("Five explanations, one unchanged physical fixture; no sidecars.")
+    print("Five explanations and five advisory plans, one unchanged physical fixture; no sidecars.")
 
 
 if __name__ == "__main__":

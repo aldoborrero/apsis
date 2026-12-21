@@ -179,6 +179,20 @@ const PCM: &[(&str, u64, &str)] = &[
     ("A_PCM/FLOAT/IEEE", 32, "pcm_f32le"),
 ];
 
+/// Single catalog for inventory corroboration and declarative skip codecs.
+pub(crate) const VIDEO_CODEC_IDS: &[(&str, &str)] = &[
+    ("V_FFV1", "ffv1"),
+    ("V_MPEGH/ISO/HEVC", "hevc"),
+    ("V_MPEG4/ISO/AVC", "h264"),
+    ("V_MPEG4/ISO/ASP", "mpeg4"),
+    ("V_AV1", "av1"),
+    ("V_VP9", "vp9"),
+    ("V_VP8", "vp8"),
+    ("V_MPEG2", "mpeg2video"),
+    ("V_MPEG1", "mpeg1video"),
+    ("V_THEORA", "theora"),
+];
+
 // An explicit codec-ID crosswalk, not substring matching of display names.
 fn codec(p: &Object) -> Result<&'static str, &'static str> {
     let id = p
@@ -193,17 +207,10 @@ fn codec(p: &Object) -> Result<&'static str, &'static str> {
             .map(|&(_, _, name)| name)
             .ok_or("properties.audio_bits_per_sample");
     }
+    if let Some(&(_, name)) = VIDEO_CODEC_IDS.iter().find(|&&(mk, _)| mk == id) {
+        return Ok(name);
+    }
     Ok(match id {
-        "V_FFV1" => "ffv1",
-        "V_MPEGH/ISO/HEVC" => "hevc",
-        "V_MPEG4/ISO/AVC" => "h264",
-        "V_MPEG4/ISO/ASP" => "mpeg4",
-        "V_AV1" => "av1",
-        "V_VP9" => "vp9",
-        "V_VP8" => "vp8",
-        "V_MPEG2" => "mpeg2video",
-        "V_MPEG1" => "mpeg1video",
-        "V_THEORA" => "theora",
         "A_AAC" => "aac",
         "A_AC3" => "ac3",
         "A_EAC3" => "eac3",

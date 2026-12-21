@@ -1,5 +1,5 @@
 //! V1 advisory policies. Only `compile_policy` admits the complete document.
-//! No I/O, execution permissions or planner conversion.
+//! No I/O or execution permissions. The UID-bound planning consumer is `plan::policy`.
 
 use std::collections::BTreeMap;
 
@@ -14,9 +14,9 @@ mod resolve;
 mod tests;
 
 pub use model::{
-    AudioAction, AudioReason, BaseTag, FileAction, FileReason, LibraryId, ProfileId,
-    ResolvedProfile, Rule, RuleDef, RuleId, Sourced, SubtitleAction, SubtitleReason, Tag,
-    TemplateDef, TemplateId, TitleScope, VideoAction,
+    AudioAction, AudioReason, BaseTag, FileAction, FileReason, InputVideoCodec, LibraryId,
+    ProfileId, ResolvedProfile, Rule, RuleDef, RuleId, Sourced, SubtitleAction, SubtitleReason,
+    Tag, TemplateDef, TemplateId, TitleScope, VideoAction, VideoPreference,
 };
 pub use naming::{AUDIO_CODECS, Naming, SUBTITLE_ROLES};
 

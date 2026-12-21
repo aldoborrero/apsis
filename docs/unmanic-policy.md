@@ -1,6 +1,6 @@
 # Cinco perfiles de consulta para Unmanic
 
-El [ejemplo TOML](../examples/unmanic/apsis.toml) expresa preferencias entre pistas **que se conservan**. No es la configuración del plugin en vivo. `apsis_engine::policy::compile_policy` comprueba el documento entero: referencias, herencia, plantillas y predicados CEL, incluso definiciones no utilizadas. Es la función de admisión de ambos comandos de consulta; `resolve_document` por sí sola solo comprueba la estructura. Ninguno de los comandos produce trabajos.
+El [ejemplo TOML](../examples/unmanic/apsis.toml) expresa preferencias entre pistas **que se conservan**. No es la configuración del plugin en vivo. `apsis_engine::policy::compile_policy` comprueba el documento entero: referencias, herencia, plantillas y predicados CEL, incluso definiciones no utilizadas. Es la función de admisión de las tres consultas; `resolve_document` por sí sola solo comprueba la estructura. Ninguno de los comandos produce trabajos.
 
 ## Qué cambia entre bibliotecas
 
@@ -41,17 +41,18 @@ La [prueba de perfiles](../crates/engine/tests/unmanic_profiles.rs) usa los byte
 ```sh
 apsis policy validate --config examples/unmanic/apsis.toml
 apsis policy explain --config examples/unmanic/apsis.toml --library kids -- muestra.mkv
+apsis policy plan --config examples/unmanic/apsis.toml --library kids -- muestra.mkv
 ```
 
 Para una demostración reproducible sin medios de usuario, `python3 -IB crates/cli/tests/policy_demo.py /ruta/al/binario/apsis` genera un MKV de un segundo con FFmpeg (CPU) y MKVToolNix en un directorio temporal privado. Consulta las cinco bibliotecas, comprueba las abstenciones por rango dinámico y rol y verifica que el archivo y el directorio no han cambiado durante las consultas. No inicia Unmanic.
 
 `validate` solo abre un TOML UTF-8 local regular de hasta 64 KiB, sin sondeos. Devuelve `status: "valid"`, `policy_version: 1`, `revision` (64 dígitos hex) y `libraries` (objeto ID lógico → ID de perfil). La revisión identifica los **bytes** y el dominio del contrato, no la equivalencia semántica. Se compila una vez por proceso, sin recargar entre selección y evaluación. No se busca YAML, TOML histórico, política implícita ni última revisión válida.
 
-`explain` requiere Linux con procfs, `mkvmerge` y `ffprobe` de confianza en `PATH`, y un ID lógico explícito presente en `libraries`. La opción `--` separa la ruta de las opciones; no se admite stdin, URI ni captura proporcionada por el cliente. Primero se compila y selecciona la biblioteca; solo entonces se abre el medio. El lector comprueba DocType EBML Matroska, fija un descriptor de solo lectura y coteja identidad de descriptor y nombres antes, entre y después de las dos observaciones. Cada herramienta consulta **una** vez ese descriptor (30 s, stdout 8 MiB y stderr 64 KiB por hijo, con veto de diagnósticos). La evidencia incompleta no se rellena con el sufijo, el perfil, una segunda consulta ni la afirmación del cliente. Por ejemplo, el demuxer compartido `matroska,webm` no basta para que `file.container` sea conocido; ni el vídeo sin PQ/HLG demuestra SDR, ni la falta de flags demuestra subtítulo `full`.
+`explain` y `plan` requieren Linux con procfs, `mkvmerge` y `ffprobe` de confianza en `PATH`, y un ID lógico explícito presente en `libraries`. La opción `--` separa la ruta de las opciones; no se admite stdin, URI ni captura proporcionada por el cliente. Primero se compila y selecciona la biblioteca; solo entonces se abre el medio. El lector comprueba DocType EBML Matroska, fija un descriptor de solo lectura y coteja identidad de descriptor y nombres antes, entre y después de las dos observaciones. Cada herramienta consulta **una** vez ese descriptor (30 s, stdout 8 MiB y stderr 64 KiB por hijo, con veto de diagnósticos). La evidencia incompleta no se rellena con el sufijo, el perfil, una segunda consulta ni la afirmación del cliente. Por ejemplo, el demuxer compartido `matroska,webm` no basta para que `file.container` sea conocido; ni el vídeo sin PQ/HLG demuestra SDR, ni la falta de flags demuestra subtítulo `full`.
 
-### Resultado para clientes Python o para el futuro planner
+### Resultados de validación y explicación
 
-Una línea JSON UTF-8 compacta con LF. Los dos comandos usan `schema_version: 1`, `command: "policy"`, `ok` booleano y **solo uno** de `result` / `error`. Comprobar también el código de salida. Son consultas distintas: aceptar `valid` únicamente en la respuesta a `validate`. Una explicación contiene `result.status` y `result.explanation`, copia exacta del DTO redactado `policy::explain` (no de `Advisory`). Los estados son terminales:
+Una línea JSON UTF-8 compacta con LF. Las tres consultas usan `schema_version: 1`, `command: "policy"`, `ok` booleano y **solo uno** de `result` / `error`. Comprobar también el código de salida. Son consultas distintas: aceptar `valid` únicamente en la respuesta a `validate`. Una explicación contiene `result.status` y `result.explanation`, copia exacta del DTO redactado `policy::explain` (no de `Advisory`). Los estados son terminales:
 
 | Salida | `ok` / estado | Interpretación |
 |---|---|---|
@@ -65,4 +66,25 @@ Una línea JSON UTF-8 compacta con LF. Los dos comandos usan `schema_version: 1`
 
 `explanation` incorpora `explain_version`, `policy_version`, `catalog_version` y `limits_version` (1), revisión, biblioteca, perfil, `lineage`, origen de defaults, correlación opaca `source`, `blocker`, filas y revisiones. UIDs son **cadenas** decimales; no convertirlos a índices ni a flotantes. `cost` es la reserva estimada, `limits` sus cotas; `trace_bytes` mide solo la explicación compacta (máximo 512 KiB), no la envoltura. La correlación no es un hash de contenido ni acredita que el archivo siga igual mañana. No aparecen rutas del sistema, títulos propuestos u observados, hechos crudos, textos CEL, salida de herramientas ni comandos de medios. Los IDs lógicos de configuración sí son públicos: no usarlos para almacenar secretos.
 
-Un cliente debe limitar stdout (p. ej. 1 MiB para la envoltura completa) y tiempo total (los dos sondeos son secuenciales), no interpretar `message` ni reconstruir preferencias a partir de las filas. Protocolo/versión desconocidos, fallo de transporte y cualquier discrepancia de ID/revisión deben detener la consulta, sin decisión sustitutiva. En Rust, para planificación futura se debe conservar el snapshot compilado y usar su evaluación vinculada; esta explicación **no es entrada de ejecución**. Aquí no se conecta `plan`, el scheduler ni los hooks de Unmanic. Ningún resultado, incluido `advisory`, autoriza escribir, encolar o recurrir a un planner anterior.
+Un cliente debe limitar stdout (p. ej. 1 MiB para la envoltura completa) y tiempo total (los dos sondeos son secuenciales), no interpretar `message` ni reconstruir preferencias a partir de las filas. Protocolo/versión desconocidos, fallo de transporte y cualquier discrepancia de ID/revisión deben detener la consulta, sin decisión sustitutiva. La explicación **no es entrada de planificación ni de ejecución**. Ningún resultado, incluido `advisory`, autoriza escribir, encolar o recurrir a un planner anterior.
+
+### Resultado de `policy plan`
+
+La consulta calcula el estado deseado con `CompiledPolicy::plan_captures`, una pareja de observaciones del mismo FD y una sola evaluación. En Rust `plan_bound` permite reutilizar hechos vinculados, no aceptar preferencias externas. En JSON `result` es directamente el informe (`plan_version: 1`, máximo 512 KiB antes de la envoltura). Incluye `library`, `profile`, `revision`, correlación `source`, procedencia `origins`, conjuntos ordenados de motivos `reasons` y cautelas `reviews` (scope, UID decimal o null, campo y código). No contiene títulos ni secuencia objetivo, selectores, codec de destino, rutas, órdenes ni estado instalable. `capability: "unverified"` y `preservation: "retain_all_except_explicit_changes"` significan respectivamente **sin capacidad demostrada** y **obligación**, no una comprobación de salida.
+
+| `status` | `operation` | Lectura correcta |
+|---|---|---|
+| `assessed` | `noop` | Sin drift observado para lo solicitado y sin revisión pendiente. |
+| `assessed` o `review` | `metadata_only` | Solo títulos de audio aprobados por el evaluador; nunca provoca encode. Los otros sujetos se conservan. |
+| `review` | `remux` o `transcode` | Una sola intención mínima cubre todos los cambios conocidos; retención de la salida **no probada**. |
+| `review` | `null` | Hay incertidumbre y ningún cambio proponible; no es un NOOP. Una operación no nula en revisión solo describe el drift conocido. |
+| `blocked` | `null` | `blocker` explica el veto terminal. Sin objetivos, operaciones ni razones parciales. |
+
+Se mantienen los mismos errores de uso, config, transporte y lectura que en `explain`. En un conjunto de cambios manda `transcode` sobre `remux` sobre `metadata_only`, sin descartar los cambios menores del objetivo interno. Nunca se pide modificar flags, recortar idiomas, eliminar o crear pistas, recodificar audio, editar títulos de subtítulos ni tocar capítulos o adjuntos. Con secciones auxiliares observadas y cambios se marca revisión, no se presume retención de payload.
+
+Opciones de perfil (heredables, sin efectos en el ejemplo publicado):
+
+- `reorder_audio = false` por defecto. Solo `true` permite convertir el ranking ya resuelto en una permutación de **todos** los UIDs de audio entre sus propios huecos. Un cambio requiere orden MKV/FF concordante después de vincular UIDs, pistas ordinarias verificadas con un único default ya declarado y concordante, y ninguna revisión del evaluador. No deduce un default cuando no lo hay. Empates conservan su orden. Vídeo, subtítulos y auxiliares no son piezas de la permutación.
+- `video = { kind = "preserve" }` por defecto. Una declaración explícita como `video = { kind = "encode_if_needed", codec = "hevc", skip_codecs = ["av1", "vp9"] }` sustituye la tabla completa. El target (`hevc` o `av1`) y cada codec admitido en `skip_codecs` son puntos fijos. Solo se evalúa el drift con un vídeo único y codec vinculado. Para proponer encode se exigen flags de rol completos/neutros, sin título significativo ni side-data declarada y transferencia BT.709 concordante y propiedades de pista MKV representables en este subconjunto. Metadatos de mastering, modos estéreo/alpha y propiedades desconocidas no son evidencia para proponer encode. Este subconjunto conservador **no demuestra SDR**, equivalencia de contenido, capacidad de encoder ni retención de color. Cualquier revisión del evaluador, incluida la preferencia por preservar HDR, veta el encode. No se convierte una preferencia en una política de tonemap, force o en garantía.
+
+**Frontera:** `apsis policy plan` es consulta local. `apsis plan --profile …`, `plan_with`, `FilePlan`, el planificador de daemons y el ensayo de copia anterior no consumen este resultado ni son alternativas si falla. No se modifican los hooks, no existe `apply` y no se importan planes JSON. Para una etapa posterior habrá que demostrar por operación y por fuente qué puede preservarse; este informe no resuelve ese problema.

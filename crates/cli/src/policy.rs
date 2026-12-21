@@ -16,15 +16,20 @@ struct Explained<'a> {
     explanation: &'a policy::ExplainV1,
 }
 
+enum Observation {
+    Explain,
+    Plan,
+}
 enum Query {
     Validate,
-    Explain(LibraryId, PathBuf),
+    Media(Observation, LibraryId, PathBuf),
 }
 
 fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<(PathBuf, Query), Error> {
-    let explain = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
-        Some("validate") => false,
-        Some("explain") => true,
+    let observation = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("validate") => None,
+        Some("explain") => Some(Observation::Explain),
+        Some("plan") => Some(Observation::Plan),
         _ => return Err(Error::PolicyUsage),
     };
     let (mut config, mut library, mut media) = (None, None, None);
@@ -33,7 +38,7 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<(PathBuf, Query
             Some("--config") if config.is_none() => {
                 config = Some(PathBuf::from(args.next().ok_or(Error::PolicyUsage)?));
             }
-            Some("--library") if explain && library.is_none() => {
+            Some("--library") if observation.is_some() && library.is_none() => {
                 let id = args
                     .next()
                     .ok_or(Error::PolicyUsage)?
@@ -41,7 +46,7 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<(PathBuf, Query
                     .map_err(|_| Error::PolicyUsage)?;
                 library = Some(LibraryId::try_from(id).map_err(|_| Error::PolicyUsage)?);
             }
-            _ if explain => {
+            _ if observation.is_some() => {
                 let path = if token == "--" {
                     args.next().ok_or(Error::PolicyUsage)?
                 } else if token.as_encoded_bytes().starts_with(b"-") {
@@ -58,8 +63,9 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<(PathBuf, Query
             _ => return Err(Error::PolicyUsage),
         }
     }
-    let query = if explain {
-        Query::Explain(
+    let query = if let Some(op) = observation {
+        Query::Media(
+            op,
             library.ok_or(Error::PolicyUsage)?,
             media.ok_or(Error::PolicyUsage)?,
         )
@@ -86,12 +92,21 @@ pub(super) async fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode
                 &json!({"status":"valid", "policy_version":1, "revision":compiled.revision(), "libraries":libraries}),
             ))
         }
-        Query::Explain(library, path) => {
+        Query::Media(op, library, path) => {
             compiled
                 .resolve(&library)
                 .map_err(|_| Error::UnknownLibrary)?;
             #[cfg(target_os = "linux")]
             {
+                if matches!(op, Observation::Plan) {
+                    let (_, plan) = crate::media::observe(&path, |mkv, ff| {
+                        compiled
+                            .plan_captures(&library, mkv, ff)
+                            .map_err(|_| Error::UnknownLibrary)
+                    })
+                    .await?;
+                    return Ok(success(Some("policy"), plan.report()));
+                }
                 let (_, evaluation) = crate::media::observe(&path, |mkv, ff| {
                     compiled
                         .evaluate_captures(&library, mkv, ff)
@@ -118,7 +133,7 @@ pub(super) async fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = path;
+                let _ = (path, op);
                 Err(Error::MediaTool(
                     "media_unavailable",
                     "This query requires Linux procfs.",

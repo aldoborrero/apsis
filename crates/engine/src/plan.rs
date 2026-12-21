@@ -10,6 +10,9 @@
 //! false-green equality. Path handling deliberately mirrors Python `pathlib`
 //! (`py_suffix`/`py_with_suffix`), not Rust's `Path::extension`.
 
+/// Read-only, UID-bound policy planning. Not a source of daemon jobs.
+pub mod policy;
+
 use serde::{Deserialize, Serialize};
 
 use crate::audio::{AudioAction, AudioActionKind, build_audio_plan};
@@ -178,6 +181,15 @@ pub struct PlanOptions {
 }
 
 // --- Planning logic (port of `_engine/plan.py`) ---
+
+/// Classify codec drift before any backend, override or legacy force decision.
+fn codec_action<'a>(source: &str, mut accepted: impl Iterator<Item = &'a str>) -> VideoAction {
+    if accepted.any(|codec| codec == source) {
+        VideoAction::Copy
+    } else {
+        VideoAction::Encode
+    }
+}
 
 /// Final path component (after the last `/`) — Python `PurePath.name`.
 fn file_name(path: &str) -> &str {
@@ -350,9 +362,11 @@ pub fn plan_with(
 
     let mut reasons: Vec<PlanReason> = Vec::new();
 
-    let mut video_action = VideoAction::Copy;
-    if !profile.video.skip_codecs.contains(&video.codec) {
-        video_action = VideoAction::Encode;
+    let mut video_action = codec_action(
+        &video.codec,
+        profile.video.skip_codecs.iter().map(String::as_str),
+    );
+    if video_action == VideoAction::Encode {
         reasons.push(PlanReason {
             code: ReasonCode::VideoCodecMismatch,
             message: format!(

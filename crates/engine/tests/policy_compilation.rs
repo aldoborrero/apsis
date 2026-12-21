@@ -1,4 +1,6 @@
-//! Synthetic metadata only. No planner, executable, files or host adapter.
+//! Synthetic metadata only. No executable, files or host adapter.
+#[path = "policy_compilation/planning.rs"]
+mod planning;
 use apsis_engine::{
     media::{
         coverage::Presence,
@@ -543,6 +545,12 @@ fn trace_budget_is_charged_after_serialization_without_partial_decisions() {
         explain(&e).blocker,
         Some(BlockCode::LimitExceeded(Limit::TraceBytes))
     );
+    let plan = planning::plan(&p, "unit", &pairs);
+    assert_eq!(
+        plan.report().blocker,
+        Some(BlockCode::LimitExceeded(Limit::TraceBytes))
+    );
+    assert!(plan.report().operation.is_none() && plan.desired().is_none());
     assert_eq!(explain(&e).cost.unwrap().evaluations, 2048);
     assert!(e.advisory().is_none());
     assert_eq!(explain(&e).rows, []);
