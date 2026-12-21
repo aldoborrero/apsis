@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use crate::config::SubtitleConfig;
-use crate::constants::is_commentary;
+use crate::media::languages::title_is_commentary;
 use crate::probe::StreamInfo;
 
 /// Expand short format names to ffprobe codec names (Python `FORMAT_ALIASES`).
@@ -34,7 +34,7 @@ pub fn filter_subtitles(streams: &[StreamInfo], config: &SubtitleConfig) -> Vec<
             if !config.keep_languages.is_empty() && !config.keep_languages.contains(&s.language) {
                 return false;
             }
-            if config.remove_commentary && is_commentary(&s.title) {
+            if config.remove_commentary && title_is_commentary(&s.title) {
                 return false;
             }
             if config.forced_only && !s.forced {
@@ -125,10 +125,14 @@ mod tests {
     fn removes_commentary() {
         let streams = [
             sub(0, "eng", "subrip", "Full"),
-            sub(1, "eng", "subrip", "Director's notes"),
+            sub(1, "eng", "subrip", "Director's Commentary"),
+            sub(2, "eng", "subrip", "Director's notes"),
+            sub(3, "eng", "subrip", "Audio Description"),
         ];
         let kept = filter_subtitles(&streams, &cfg("{}"));
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].title, "Full");
+        assert_eq!(
+            kept.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(),
+            ["Full", "Director's notes", "Audio Description"]
+        );
     }
 }

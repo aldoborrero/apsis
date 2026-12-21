@@ -6,6 +6,7 @@
 
 ```text
 apsis inspect [--] ARCHIVO
+apsis inspect --media-v1 movie|tv|anime [--] ARCHIVO
 apsis plan --config PERFILES.toml --profile NOMBRE [--] ARCHIVO
 ```
 
@@ -29,7 +30,9 @@ when = "video != null && video.height >= 2160"
 set = { "video.codec" = "av1" }
 ```
 
-## Qué se calcula y con qué límites
+La variante explícita de `inspect` sigue el [contrato Media v1](media-v1.md#integración-cli): misma envoltura JSON, otro `result`. Es la única que utiliza mkvmerge y exige Matroska (no WebM); nunca se activa por sufijo, configuración o perfil. Por defecto ni `inspect` ni `plan` buscan mkvmerge.
+
+## Qué se calcula y con qué límites por defecto
 
 1. Validar argumentos; en `plan` leer el perfil y llamar a `validate_rules` sobre todas sus reglas (incluidas las que no coincidirán). Resolver y comprobar el medio antes de lanzar un proceso. No aplicar marcas ignore, estado Done, cachés por `mtime:size` ni reglas de descubrimiento del coordinador.
 2. Hacer **una** consulta de metadatos con un `ffprobe` de confianza disponible en `PATH` o empaquetado. Pasar la ruta como un argumento, sin shell, stdin cerrado, salida JSON `show_streams` + `show_format`, sin volcado de paquetes, frames o datos binarios. Alcance mínimo v1: contenedores autocontenidos Matroska/WebM y familia MOV/MP4. Restringir protocolos a `file` y demuxers a esas familias; no abrir listas de reproducción, scripts, referencias externas MOV ni recursos de red. No basta con comprobar el sufijo. Sin reportes a archivo (tampoco por `FFREPORT`), FFmpeg de transcodificación, GPU, escrituras auxiliares ni callbacks. No se ofrece aislamiento para analizar multimedia hostil ni se demuestra que un sistema de archivos montado sea físicamente local.
@@ -127,7 +130,7 @@ Con un vídeo HEVC ya aceptado y sin otras diferencias, el resultado es distinto
 }
 ```
 
-El plan no entrega mapas de pistas, rutas de salida, comandos, argumentos ejecutables, acciones de retag o eliminación ni garantías de que un backend materialice el perfil. La selección legacy puede descartar audios/subtítulos, confundir comentarios, cambiar títulos/defaults o dejar el resultado sin audio; no hay aquí verificación de equivalencia ni autorización de limpieza. `replace_original` (sea `true` o `false`) no cambia el carácter de solo lectura. El parche de motor de esta iteración cambia la ruta derivada en modo copia, limita `video.bit_depth` a 8/10 y puede pedir `encode` por HDR→SDR con `hdr_policy = "tonemap"` incluso cuando el codec figura en `skip_codecs`; no añade pistas al inventario. Las decisiones siguen el motor integrado, no se reproducen por separado. Opciones como `crop=auto`, `extract`, `vmaf` o `custom_args` no convierten una preview en una prueba de capacidad. Este JSON **no** es un `Job`, un `FilePlan` reinyectable, la salida cruda de ffprobe o un sustituto de la verificación previa a una migración.
+El plan no entrega mapas de pistas, rutas de salida, comandos, argumentos ejecutables, acciones de retag o eliminación ni garantías de que un backend materialice el perfil. El motor comparte el reconocimiento de roles de título con Media v1: con `remove_commentary`, «Director's Commentary» se reconoce como comentario; «Audio Description» y «Director's notes» ya no se descartan por una subcadena. Es una diferencia semántica intencionada respecto al legado, no un nuevo filtro ni otro planificador. La selección legacy puede descartar audios/subtítulos, cambiar títulos/defaults o dejar el resultado sin audio; no hay aquí verificación de equivalencia ni autorización de limpieza. `replace_original` (sea `true` o `false`) no cambia el carácter de solo lectura. El parche de motor de esta iteración cambia la ruta derivada en modo copia, limita `video.bit_depth` a 8/10 y puede pedir `encode` por HDR→SDR con `hdr_policy = "tonemap"` incluso cuando el codec figura en `skip_codecs`; no añade pistas al inventario. Las decisiones siguen el motor integrado, no se reproducen por separado. Opciones como `crop=auto`, `extract`, `vmaf` o `custom_args` no convierten una preview en una prueba de capacidad. Este JSON **no** es un `Job`, un `FilePlan` reinyectable, la salida cruda de ffprobe o un sustituto de la verificación previa a una migración.
 
 ## Terminación y errores
 

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::config::{AudioConfig, Bitrate};
-use crate::constants::is_commentary;
+use crate::media::languages::title_is_commentary;
 use crate::probe::StreamInfo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +47,7 @@ pub fn build_audio_plan(streams: &[StreamInfo], config: &AudioConfig) -> Vec<Aud
     // 2. Remove commentary (fall back to the pre-filter list if all removed).
     if config.remove_commentary {
         let before = kept.clone();
-        kept.retain(|s| !is_commentary(&s.title));
+        kept.retain(|s| !title_is_commentary(&s.title));
         if kept.is_empty() && !before.is_empty() {
             kept = before;
         }
@@ -233,12 +233,12 @@ mod tests {
     #[test]
     fn removes_commentary_but_keeps_all_if_only_commentary() {
         let mixed = [
-            audio(0, "eng", 2, "Main"),
-            audio(1, "eng", 2, "Director Commentary"),
+            audio(0, "eng", 2, "Audio Description"),
+            audio(1, "eng", 2, "Director's Commentary"),
         ];
         let plan = build_audio_plan(&mixed, &cfg("{}"));
         assert_eq!(plan.len(), 1);
-        assert_eq!(plan[0].stream.title, "Main");
+        assert_eq!(plan[0].stream.title, "Audio Description");
 
         let only_comm = [audio(0, "eng", 2, "Commentary")];
         let plan = build_audio_plan(&only_comm, &cfg("{}"));

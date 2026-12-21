@@ -195,6 +195,137 @@ with open(os.environ['LOG'], 'a') as log:
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
 
+    def advanced(self, path=None, library="movie", **kw):
+        return self.call("inspect", "--media-v1", library, "--", path or self.media, **kw)
+
+    def test_media_admission_and_invocation_bounds(self):
+        self.call("inspect", "--media-v1", "unknown", self.media, error="usage", exit=2)
+        self.call("plan", "--media-v1", "tv", self.media, error="usage", exit=2)
+        mkv = self.bin / "mkvmerge"
+        doc = b"\x42\x82\x88matroska"
+        header = bytes.fromhex("1a45dfa3")
+        for body in [header+b"\xff"+doc, header+b"\x9b"+doc,
+                     header+b"\x96"+doc+doc, header+b"\x8d\xec\x8b"+doc,
+                     header+bytes.fromhex("5010")+doc.ljust(4100), b"not-ebml"+doc]:
+            self.media.write_bytes(body)
+            self.advanced(error="media_type", exit=5)
+        self.assertFalse(self.log.exists())
+        self.media.write_bytes(header+b"\x8b"+doc)
+        self.advanced(error="media_unavailable", exit=5)
+        for script, error in [("print('X' * (8 << 20))", "media_limit"),
+                              ("sys.stderr.write('X' * 65537)", "media_limit"),
+                              ("sys.stderr.write('private')", "media_failed"),
+                              ("sys.exit(1)", "media_failed")]:
+            mkv.write_text(f"#!{sys.executable}\nimport os,sys\n"
+                           "assert sys.argv[1:] == ['-J','/proc/self/fd/0']\n"
+                           "assert 'FFREPORT' not in os.environ and 'LOG' not in os.environ\n" + script)
+            mkv.chmod(0o700)
+            self.advanced(error=error, exit=5)
+        self.assertFalse(self.log.exists())  # second child never started
+
+    def test_media_blocked_observation_is_not_partial_policy(self):
+        self.media.write_bytes(bytes.fromhex('1a45dfa38b428288') + b'matroska')
+        mkv = dict(container=dict(type='Matroska', supported=True, recognized=True),
+                   errors=[], warnings=['diagnostic'], tracks=[], attachments=[], chapters=[],
+                   global_tags=[], track_tags=[])
+        ff = dict(format=dict(format_name='matroska,webm'), streams=[], chapters=[])
+        def output(tool, text):
+            child = self.bin / tool
+            child.write_text(f'#!{sys.executable}\nprint({text!r})')
+            child.chmod(0o700)
+        output('mkvmerge', json.dumps(mkv))
+        output('ffprobe', json.dumps(ff))
+        r = self.advanced()
+        self.assertTrue(r['manifest']['inventory']['blockers'])
+        self.assertEqual(set(r['policy']['result']), {'status','blockers'})
+        self.assertEqual(r['policy']['result']['status'], 'blocked')
+        for raw in ['{', json.dumps(ff | {'packets': []}), '{"streams":[],"streams":[]}']:
+            output('ffprobe', raw)
+            self.advanced(error='media_metadata', exit=5)
+
+    def test_media_pinned_identity(self):
+        header = bytes.fromhex('1a45dfa38b428288') + b'matroska'
+        self.media.write_bytes(header)
+        alias = self.root / 'alias.mkv'
+        alias.symlink_to(self.media)
+        replacement = self.root / 'replacement.mkv'
+        replacement.write_bytes(header)
+        # A controlled child swaps only the synthetic caller-visible name. Its input
+        # FD remains on the original inode; accepting output from that FD is not enough.
+        for child in ['mkvmerge', 'ffprobe']:
+            alias.unlink()
+            alias.symlink_to(self.media)
+            (self.bin / 'mkvmerge').write_text(f'#!{sys.executable}\nprint("{{}}")')
+            (self.bin / 'mkvmerge').chmod(0o700)
+            target = self.bin / child
+            target.write_text(f'#!{sys.executable}\nimport os,sys\n'
+                              f'assert os.path.samefile(sys.argv[-1], {str(self.media)!r})\n'
+                              f'os.unlink({str(alias)!r}); os.symlink({str(replacement)!r}, {str(alias)!r})\n'
+                              'print("{}")')
+            target.chmod(0o700)
+            self.advanced(alias, error="source_changed", exit=5)
+        target = self.bin / 'mkvmerge'
+        target.write_text(f'#!{sys.executable}\nimport os\np={str(self.media)!r}\ns=os.stat(p)\n'
+                          'with open(p,"r+b") as f: f.write(b"X")\n'
+                          'os.utime(p, ns=(s.st_atime_ns,s.st_mtime_ns))\nprint("{}")')
+        self.advanced(error="source_changed", exit=5)  # same inode, size and mtime
+
+    def test_real_media_observation(self):
+        self.fake.unlink()
+        for name in ['ffprobe', 'mkvmerge']:
+            (self.bin / name).symlink_to(shutil.which(name))
+        def generate(argv):
+            subprocess.run(argv, cwd=self.root, stdin=subprocess.DEVNULL, check=True, timeout=12)
+        generate(['ffmpeg','-nostdin','-v','error','-f','lavfi','-i','color=size=16x16:rate=1',
+                  '-frames:v','1','-c:v','libvpx-vp9','-threads','1','-f','webm', 'disguised.mkv'])
+        self.advanced('disguised.mkv', error='media_type', exit=5)
+        self.assertEqual(self.call('inspect','disguised.mkv')['video']['codec'], 'vp9')
+        generate(['ffmpeg','-nostdin','-v','error','-f','lavfi','-i','anullsrc=r=8000:cl=mono',
+                  '-t','0.1','-threads','1','-c:a','flac','a.flac'])
+        (self.root/'t.srt').write_text('1\n00:00:00,000 --> 00:00:00,500\nX\n')
+        flags = ['--'+k+'-flag' for k in ['hearing-impaired','visual-impaired','text-descriptions','original','commentary']]
+        for explicit in [False, True]:
+            options = [v for k in flags for v in (k,'0:0')] if explicit else []
+            media = self.root / ('explicit.data' if explicit else 'implicit.data')
+            generate(['mkvmerge','-q','-o',media,'--language','0:eng','a.flac','--language','0:en',
+                      '--track-name','0:Full',*options,'t.srt','--language','0:fr',
+                      '--default-track-flag','0:0',*options,'t.srt'])
+            def snapshot():
+                s = media.stat()
+                return (s.st_dev,s.st_ino,s.st_size,s.st_ctime_ns,s.st_mtime_ns,media.read_bytes(),set(self.root.iterdir()))
+            before = snapshot()
+            for library in ['movie','tv','anime']:
+                r = self.advanced(media, library=library)
+                self.assertEqual(r, self.advanced(media, library=library))
+                self.assertEqual(set(r), {'manifest','input','mode','languages','policy'})
+                self.assertEqual((r['input'],r['mode']), (str(media),'media_v1'))
+                inv = r['manifest']['inventory']
+                self.assertEqual(inv['blockers'], [])
+                self.assertEqual(inv['source'], dict(zip(['device','inode','size','ctime_ns','mtime_ns'],map(str,before[:5]))))
+                self.assertEqual(inv['source'], r['languages']['source'])
+                self.assertEqual(inv['source'], r['policy']['source'])
+                self.assertEqual(r['policy']['library'], library)
+                self.assertEqual(len(r['manifest']['unverified']), 5)
+                self.assertEqual(r['policy']['result']['status'], 'advisory')
+                advice = r['policy']['result']['by_uid']
+                audio, anchor, candidate = inv['tracks']
+                self.assertEqual(advice[audio['uid']]['advice']['name'], 'Inglés (FLAC 1.0)')
+                self.assertEqual(set(advice), set(r['languages']['by_uid']))
+                props = json.loads(candidate['mkvmerge'])['properties']
+                keys = ['flag_hearing_impaired','flag_visual_impaired','flag_original','flag_commentary','flag_text_descriptions']
+                choice = advice[candidate['uid']]
+                if not explicit:
+                    self.assertTrue(all(k not in props for k in keys))
+                    self.assertEqual(choice, {'advice':{'action':'review'},'reasons':['subtitle_not_proven_ordinary']})
+                else:
+                    self.assertTrue(all(props[k] is False for k in keys))
+                    stream, = [s for s in inv['streams'] if s['global_index']==candidate['mapping']['global_index']]
+                    if json.loads(stream['ffprobe'])['disposition']['dub']:
+                        self.assertEqual(choice, {'advice':{'action':'review'},'reasons':['protected_role']})
+                    else:
+                        self.assertEqual(choice['advice'], {'action':'propose_exclusion','anchor_uid':anchor['uid']})
+            self.assertEqual(before, snapshot())
+
     def test_real_probe_is_read_only(self):
         self.fake.unlink()
         self.fake.symlink_to(shutil.which("ffprobe"))  # Nothing else (including ffmpeg) on CLI PATH.

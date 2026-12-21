@@ -17,13 +17,13 @@ async fn drain(
     mut pipe: impl AsyncRead + Unpin,
     limit: usize,
     mut keep: Option<&mut Vec<u8>>,
-) -> Result<(), Error> {
+) -> Result<usize, Error> {
     let mut total = 0;
     let mut chunk = [0; 4096];
     loop {
         let n = pipe.read(&mut chunk).await.map_err(|_| Error::Internal)?;
         if n == 0 {
-            return Ok(());
+            return Ok(total);
         }
         total += n;
         if total > limit {
@@ -36,8 +36,8 @@ async fn drain(
 }
 
 pub(super) async fn query(path: &str) -> Result<Probe, Error> {
-    let deadline = Instant::now() + TIMEOUT;
-    let mut child = Command::new("ffprobe")
+    let mut command = Command::new("ffprobe");
+    command
         .args([
             "-v",
             "error",
@@ -57,7 +57,15 @@ pub(super) async fn query(path: &str) -> Result<Probe, Error> {
         ])
         .arg(path)
         .env_remove("FFREPORT")
-        .stdin(Stdio::null())
+        .stdin(Stdio::null());
+    parse(&capture(command, false).await?)
+}
+
+/// The same byte ceilings, deadline and reap path apply to every tool.
+/// Strict mode also rejects successful children reporting diagnostics on stderr.
+pub(super) async fn capture(mut command: Command, strict: bool) -> Result<Vec<u8>, Error> {
+    let deadline = Instant::now() + TIMEOUT;
+    let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -68,18 +76,18 @@ pub(super) async fn query(path: &str) -> Result<Probe, Error> {
     let capture = async {
         let stdout = child.stdout.take().ok_or(Error::Internal)?;
         let stderr = child.stderr.take().ok_or(Error::Internal)?;
-        let ((), (), status) = tokio::try_join!(
+        let (_, diagnostics, status) = tokio::try_join!(
             drain(stdout, STDOUT_MAX, Some(&mut buf)),
             drain(stderr, STDERR_MAX, None),
             async { child.wait().await.map_err(|_| Error::Internal) }
         )?;
-        Ok(status)
+        Ok((status, diagnostics))
     };
     match timeout_at(deadline, capture)
         .await
         .unwrap_or(Err(Error::ProbeTimeout))
     {
-        Ok(status) if status.success() => parse(&buf),
+        Ok((status, diagnostics)) if status.success() && (!strict || diagnostics == 0) => Ok(buf),
         Ok(_) => Err(Error::ProbeFailed),
         Err(err) => {
             // start_kill can race normal exit. In either case wait for the direct child.

@@ -1,5 +1,7 @@
 //! Local JSON v1 interface. Only the metadata probe starts a child process.
 mod input;
+#[cfg(target_os = "linux")]
+mod media;
 mod probe;
 
 use std::ffi::OsString;
@@ -23,6 +25,10 @@ enum Error {
     ProbeTimeout,
     Override,
     Internal,
+    MediaType,
+    SourceChanged,
+    MediaMetadata,
+    MediaTool(&'static str, &'static str),
 }
 
 impl Error {
@@ -57,6 +63,14 @@ impl Error {
                 "override",
                 "Profile rules could not be resolved for this input.",
             ),
+            Self::MediaType => (5, "media_type", "Expected a bounded Matroska EBML header."),
+            Self::SourceChanged => (
+                5,
+                "source_changed",
+                "Media identity changed during inspection.",
+            ),
+            Self::MediaMetadata => (5, "media_metadata", "Invalid or disallowed media metadata."),
+            Self::MediaTool(code, message) => (5, code, message),
             Self::Internal => (1, "internal", "Internal query error."),
         }
     }
@@ -95,9 +109,19 @@ fn inspect(input: &str, p: &Probe) -> Value {
 async fn run(command: Option<&str>, args: impl Iterator<Item = OsString>) -> Result<Value, Error> {
     let (path, selected) = input::arguments(command, args)?;
     // Validate even rules that will not match, before starting ffprobe.
-    let selected = selected
-        .map(|(config, name)| input::profile(&config, &name).map(|p| (name, p)))
-        .transpose()?;
+    let selected = match selected {
+        #[cfg(target_os = "linux")]
+        input::Mode::Media(library) => return media::inspect(&path, library).await,
+        #[cfg(not(target_os = "linux"))]
+        input::Mode::Media(_) => {
+            return Err(Error::MediaTool(
+                "media_unavailable",
+                "This inspection mode requires Linux procfs.",
+            ));
+        }
+        input::Mode::Plan(config, name) => Some((name.clone(), input::profile(&config, &name)?)),
+        input::Mode::Inspect => None,
+    };
     let (path, size) = input::media(&path)?;
     let p = probe::query(&path).await?;
     let Some((name, base)) = selected else {
