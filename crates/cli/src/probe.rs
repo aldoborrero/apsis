@@ -16,7 +16,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 async fn drain(
     mut pipe: impl AsyncRead + Unpin,
     limit: usize,
-    mut keep: Option<&mut Vec<u8>>,
+    retain: usize,
+    kept: &mut Vec<u8>,
 ) -> Result<usize, Error> {
     let mut total = 0;
     let mut chunk = [0; 4096];
@@ -29,9 +30,8 @@ async fn drain(
         if total > limit {
             return Err(Error::ProbeLimit);
         }
-        if let Some(buf) = &mut keep {
-            buf.extend_from_slice(&chunk[..n]);
-        }
+        let copy = n.min(retain.saturating_sub(kept.len()));
+        kept.extend_from_slice(&chunk[..copy]);
     }
 }
 
@@ -58,12 +58,16 @@ pub(super) async fn query(path: &str) -> Result<Probe, Error> {
         .arg(path)
         .env_remove("FFREPORT")
         .stdin(Stdio::null());
-    parse(&capture(command, false).await?)
+    parse(&capture(command, None).await?.0)
 }
 
-/// The same byte ceilings, deadline and reap path apply to every tool.
-/// Strict mode also rejects successful children reporting diagnostics on stderr.
-pub(super) async fn capture(mut command: Command, strict: bool) -> Result<Vec<u8>, Error> {
+/// `None` discards diagnostics (legacy mode). `Some(n)` accepts at most n
+/// stderr bytes for inspection, never a truncated prefix. The hard pipe
+/// ceilings, deadline and direct-child reap apply regardless of the mode.
+pub(super) async fn capture(
+    mut command: Command,
+    diagnostic_max: Option<usize>,
+) -> Result<(Vec<u8>, Vec<u8>), Error> {
     let deadline = Instant::now() + TIMEOUT;
     let mut child = command
         .stdout(Stdio::piped())
@@ -73,12 +77,18 @@ pub(super) async fn capture(mut command: Command, strict: bool) -> Result<Vec<u8
         .map_err(|_| Error::ProbeUnavailable)?;
     // Dropping `capture` closes both pipes on *every* path (including timeout).
     let mut buf = Vec::new();
+    let mut stderr_bytes = Vec::new();
     let capture = async {
         let stdout = child.stdout.take().ok_or(Error::Internal)?;
         let stderr = child.stderr.take().ok_or(Error::Internal)?;
         let (_, diagnostics, status) = tokio::try_join!(
-            drain(stdout, STDOUT_MAX, Some(&mut buf)),
-            drain(stderr, STDERR_MAX, None),
+            drain(stdout, STDOUT_MAX, STDOUT_MAX, &mut buf),
+            drain(
+                stderr,
+                STDERR_MAX,
+                diagnostic_max.unwrap_or(0),
+                &mut stderr_bytes
+            ),
             async { child.wait().await.map_err(|_| Error::Internal) }
         )?;
         Ok((status, diagnostics))
@@ -87,7 +97,9 @@ pub(super) async fn capture(mut command: Command, strict: bool) -> Result<Vec<u8
         .await
         .unwrap_or(Err(Error::ProbeTimeout))
     {
-        Ok((status, diagnostics)) if status.success() && (!strict || diagnostics == 0) => Ok(buf),
+        Ok((status, n)) if status.success() && diagnostic_max.is_none_or(|max| n <= max) => {
+            Ok((buf, stderr_bytes))
+        }
         Ok(_) => Err(Error::ProbeFailed),
         Err(err) => {
             // start_kill can race normal exit. In either case wait for the direct child.

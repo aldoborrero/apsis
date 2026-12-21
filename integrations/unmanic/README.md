@@ -120,10 +120,23 @@ the host's process group. If the host dies, control-pipe EOF triggers cleanup
 of the CLI group and adopted probes, including those in separate sessions.
 This assumes trusted tools; it is not a sandbox or proof about payloads.
 A clean v1 `inspect` error `media_type` with exit 5 and stable source is cached
-as `rust_out_of_scope` (e.g. WebM named `.mkv`). Other errors are retried on the
+as `rust_out_of_scope` (e.g. WebM named `.mkv`). One `media_failed` response
+is cacheable as `rust_blocked`: exit 5, no result, `error.probe_blocker` exactly
+`mp3_header_missing` and the complete matching `error.source`. It is **not** a
+successful probe or a partial inventory. An ordinary valid exit-0 blocked
+inventory may additionally report `result.probe_blocker: unknown_stream_codec`.
+It retains its other blockers. Both reasons count once per file; neither is
+inferred from stderr, names or streams in Python. Other errors are retried on the
 next sweep, not inside the call. Shadow fingerprints include config/backend, adapter code
-and the selected executable's stat identity. For a mutable installation, use
-`--refresh` after changing dependencies behind an unchanged launcher.
+and the selected executable's stat identity. The scanner fingerprints its
+configured `--ffprobe` and `mkvmerge` from its own PATH; those need not be the
+programs the Rust CLI actually launched. The adapter starts the CLI with
+`os.defpath`, **not** the scanner PATH or configured ffprobe. Use an immutable
+wrapper that pins the Rust executable and both probes (and their runtime
+closure); select a new wrapper/package path whenever any dependency changes.
+The fingerprint does not follow a wrapper to hash its targets. After changing
+anything behind an unchanged launcher or system PATH, use `--refresh` or fresh
+state before interpreting counts, including cached blockers.
 
 **Compare on the same small synthetic fixture set, with two fresh state
 directories.** Use two otherwise matching `mode: shadow` configs pointing at
@@ -145,6 +158,24 @@ of files**. `rust_advice_tracks` counts **track UIDs** by advice, including
 `keep` with or without suggested metadata edits. None is equivalent to a
 Python plan, proof of preservation, authorization to remove a track, or an
 instruction to enqueue. Do not sum or subtract these different populations.
+
+The adapter projects the typed [Media v1](../../docs/media-v1.md) result without
+reading another file or parsing the opaque probe JSON. Optional `suggestions`
+and `coverage` are not required from an older CLI. In `last_known`, per library:
+
+| Series | Unit and interpretation |
+|---|---|
+| `rust_action_tracks` / `_files` | Track UIDs / files with each `audio:` or `subtitle:` action or difference (`rename`, `retag`). Count `suggestions` if present, otherwise the historical `keep` fields. `review` can have a metadata suggestion. ISO and IETF together still count as **one** retag per UID. |
+| `rust_reason_*`, `rust_language_reason_*`, `rust_role_*` | Tracks / files per type and distinct policy reason, language reason or reported role. Roles from titles and flags remain separate; e.g. `subtitle:title_roles:sdh`. Unknown reason text becomes `other`. |
+| `rust_mapping_rows` / `_files`, `rust_blocker_rows` / `_files` | MKV track rows by type and reported mapping status (even when UID is unusable); final policy blocker rows by code, not unique tracks. Only count propagated blockers once, not again in inventory and languages. |
+| `rust_probe_blocker_files` | Files with a confirmed probe blocker. Generic probe errors are not counts of this kind. |
+| `rust_coverage_tracks` / `_files` | UIDs / files per reported category, including unresolved audio and subtitles. Files additionally count one state per exact `es-ES`/`es-419` and class, or the coverage blocker. Only positive observations are pooled under `es_other_declared` for other declared countries/regions. `not_observed` is **not** proof that a dub or matching subtitle is missing. No coverage series from an older CLI means **not reported**. |
+| `rust_review_groups`, `rust_group_member_tracks` / `_files` | Group count / member UIDs / files by `audio` or `full_subtitle`. Alternatives for review, not pairs, duplicate counts or removal candidates. |
+
+A file contributes at most one to each `_files` key even if several tracks have
+the same signal. Keys can overlap. No UID, variant from free text, suggested
+value, title, blocker field path or raw probe diagnostic is persisted in these
+series. Cache invalidation and `--refresh` apply to blocked observations too.
 
 ### Run and monitor on Linux
 

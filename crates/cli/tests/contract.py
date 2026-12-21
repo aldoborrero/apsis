@@ -239,6 +239,7 @@ with open(os.environ['LOG'], 'a') as log:
         self.assertTrue(r['manifest']['inventory']['blockers'])
         self.assertEqual(set(r['policy']['result']), {'status','blockers'})
         self.assertEqual(r['policy']['result']['status'], 'blocked')
+        self.assertEqual(r['coverage']['result'], {'status':'blocked', 'reason':'upstream_blocked'})
         for raw in ['{', json.dumps(ff | {'packets': []}), '{"streams":[],"streams":[]}']:
             output('ffprobe', raw)
             self.advanced(error='media_metadata', exit=5)
@@ -297,7 +298,9 @@ with open(os.environ['LOG'], 'a') as log:
             for library in ['movie','tv','anime']:
                 r = self.advanced(media, library=library)
                 self.assertEqual(r, self.advanced(media, library=library))
-                self.assertEqual(set(r), {'manifest','input','mode','languages','policy'})
+                self.assertEqual(set(r), {'manifest','input','mode','languages','policy','coverage'})
+                self.assertEqual(r['coverage']['source'], r['languages']['source'])
+                self.assertEqual(r['coverage']['result']['status'], 'advisory')
                 self.assertEqual((r['input'],r['mode']), (str(media),'media_v1'))
                 inv = r['manifest']['inventory']
                 self.assertEqual(inv['blockers'], [])
@@ -310,6 +313,7 @@ with open(os.environ['LOG'], 'a') as log:
                 advice = r['policy']['result']['by_uid']
                 audio, anchor, candidate = inv['tracks']
                 self.assertEqual(advice[audio['uid']]['advice']['name'], 'Inglés (FLAC 1.0)')
+                self.assertEqual(advice[audio['uid']]['suggestions']['name'], 'Inglés (FLAC 1.0)')
                 self.assertEqual(set(advice), set(r['languages']['by_uid']))
                 props = json.loads(candidate['mkvmerge'])['properties']
                 keys = ['flag_hearing_impaired','flag_visual_impaired','flag_original','flag_commentary','flag_text_descriptions']

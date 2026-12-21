@@ -13,7 +13,6 @@ use apsis_engine::{
 };
 use serde_json::{Value, json};
 
-#[derive(Clone, Copy)]
 enum Error {
     Usage,
     Input,
@@ -29,10 +28,14 @@ enum Error {
     SourceChanged,
     MediaMetadata,
     MediaTool(&'static str, &'static str),
+    #[cfg(target_os = "linux")]
+    MediaFailed,
+    #[cfg(target_os = "linux")]
+    Mp3HeaderMissing(apsis_engine::media::model::SourceIdentity),
 }
 
 impl Error {
-    fn public(self) -> (u8, &'static str, &'static str) {
+    fn public(&self) -> (u8, &'static str, &'static str) {
         match self {
             Self::Usage => (
                 2,
@@ -71,6 +74,12 @@ impl Error {
             ),
             Self::MediaMetadata => (5, "media_metadata", "Invalid or disallowed media metadata."),
             Self::MediaTool(code, message) => (5, code, message),
+            #[cfg(target_os = "linux")]
+            Self::MediaFailed | Self::Mp3HeaderMissing(_) => (
+                5,
+                "media_failed",
+                "A metadata tool failed or reported diagnostics.",
+            ),
             Self::Internal => (1, "internal", "Internal query error."),
         }
     }
@@ -171,9 +180,16 @@ async fn main() -> ExitCode {
         ),
         Err(err) => {
             let (exit, code, message) = err.public();
+            let error = match err {
+                #[cfg(target_os = "linux")]
+                Error::Mp3HeaderMissing(source) => {
+                    json!({"code":code, "message":message, "probe_blocker":"mp3_header_missing", "source":source})
+                }
+                _ => json!({"code":code, "message":message}),
+            };
             (
                 exit,
-                json!({"schema_version":1, "command":command, "ok":false, "error":{"code":code, "message":message}}),
+                json!({"schema_version":1, "command":command, "ok":false, "error":error}),
             )
         }
     };

@@ -171,12 +171,33 @@ fn kind(v: Option<&Value>, mkv: bool) -> TrackKind {
     }
 }
 
+// A Matroska PCM ID alone does not specify a sample width. Only compare
+// these observed representations when both probes corroborate the width.
+const PCM: &[(&str, u64, &str)] = &[
+    ("A_PCM/INT/LIT", 16, "pcm_s16le"),
+    ("A_PCM/INT/LIT", 24, "pcm_s24le"),
+    ("A_PCM/FLOAT/IEEE", 32, "pcm_f32le"),
+];
+
 // An explicit codec-ID crosswalk, not substring matching of display names.
-fn codec(id: &str) -> Option<&'static str> {
-    Some(match id {
+fn codec(p: &Object) -> Result<&'static str, &'static str> {
+    let id = p
+        .get("codec_id")
+        .and_then(Value::as_str)
+        .ok_or("properties.codec_id")?;
+    if PCM.iter().any(|&(mk, _, _)| mk == id) {
+        let bits = p.get("audio_bits_per_sample").and_then(Value::as_u64);
+        return PCM
+            .iter()
+            .find(|&&(mk, width, _)| mk == id && Some(width) == bits)
+            .map(|&(_, _, name)| name)
+            .ok_or("properties.audio_bits_per_sample");
+    }
+    Ok(match id {
         "V_FFV1" => "ffv1",
         "V_MPEGH/ISO/HEVC" => "hevc",
         "V_MPEG4/ISO/AVC" => "h264",
+        "V_MPEG4/ISO/ASP" => "mpeg4",
         "V_AV1" => "av1",
         "V_VP9" => "vp9",
         "V_VP8" => "vp8",
@@ -188,6 +209,8 @@ fn codec(id: &str) -> Option<&'static str> {
         "A_EAC3" => "eac3",
         "A_DTS" => "dts",
         "A_FLAC" => "flac",
+        "A_ALAC" => "alac",
+        "A_WAVPACK4" => "wavpack",
         "A_TRUEHD" => "truehd",
         "A_OPUS" => "opus",
         "A_VORBIS" => "vorbis",
@@ -200,8 +223,22 @@ fn codec(id: &str) -> Option<&'static str> {
         "S_HDMV/PGS" => "hdmv_pgs_subtitle",
         "S_VOBSUB" => "dvd_subtitle",
         "S_DVBSUB" => "dvb_subtitle",
-        _ => return None,
+        _ => return Err("properties.codec_id"),
     })
+}
+
+fn probe_codec(f: &Object) -> Result<&str, &'static str> {
+    let name = f
+        .get("codec_name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && *s != "unknown")
+        .ok_or("codec_name")?;
+    if let Some(&(_, bits, _)) = PCM.iter().find(|&&(_, _, ff)| ff == name)
+        && f.get("bits_per_sample").and_then(Value::as_u64) != Some(bits)
+    {
+        return Err("bits_per_sample");
+    }
+    Ok(name)
 }
 
 const FLAGS: &[(&str, &str)] = &[
@@ -394,14 +431,15 @@ fn check_track(t: &Track, i: usize, id: Option<TrackUid>, blockers: &mut Vec<Blo
         bad("properties");
         return false;
     };
-    if !p.get("codec_id").and_then(Value::as_str).is_some_and(|s| {
-        codec(s).is_some()
-            && matches!(
-                (s.as_bytes().first(), t.kind),
-                (Some(b'V'), TrackKind::Video)
-                    | (Some(b'A'), TrackKind::Audio)
-                    | (Some(b'S'), TrackKind::Subtitle)
-            )
+    if let Err(field) = codec(p) {
+        bad(field);
+    } else if !p.get("codec_id").and_then(Value::as_str).is_some_and(|s| {
+        matches!(
+            (s.as_bytes().first(), t.kind),
+            (Some(b'V'), TrackKind::Video)
+                | (Some(b'A'), TrackKind::Audio)
+                | (Some(b'S'), TrackKind::Subtitle)
+        )
     }) {
         bad("properties.codec_id");
     }
@@ -442,12 +480,9 @@ fn check_stream(s: &Stream, i: usize, blockers: &mut Vec<Blocker>) -> bool {
         bad("codec_type");
     }
     if normal(s)
-        && !f
-            .get("codec_name")
-            .and_then(Value::as_str)
-            .is_some_and(|v| !v.is_empty() && v != "unknown")
+        && let Err(field) = probe_codec(f)
     {
-        bad("codec_name");
+        bad(field);
     }
     for k in ["width", "height"] {
         if f.get(k)
@@ -581,11 +616,8 @@ fn compare(t: &Track, s: &Stream) -> Pair {
     let f = &s.ffprobe.0;
     let tags = f.get("tags");
     let tag = |k| tags.and_then(|v| v.get(k)).and_then(Value::as_str);
-    let mk = prop("codec_id").and_then(Value::as_str).and_then(codec);
-    let ff = f
-        .get("codec_name")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty() && *s != "unknown");
+    let mk = p.and_then(Value::as_object).and_then(|p| codec(p).ok());
+    let ff = probe_codec(f).ok();
     if mk.zip(ff).is_some_and(|(a, b)| a != b) {
         return Pair::Conflict("codec_id");
     }
@@ -1053,6 +1085,123 @@ mod tests {
         inv.blockers
             .iter()
             .any(|b| b.code == code && b.field == field)
+    }
+
+    #[test]
+    fn observed_codec_ids_bind_without_using_row_or_selector_order() {
+        let cases = [
+            ("V_MPEG4/ISO/ASP", "mpeg4", None),
+            ("A_ALAC", "alac", None),
+            ("A_WAVPACK4", "wavpack", None),
+            ("A_PCM/INT/LIT", "pcm_s16le", Some(16)),
+            ("A_PCM/INT/LIT", "pcm_s24le", Some(24)),
+            ("A_PCM/FLOAT/IEEE", "pcm_f32le", Some(32)),
+        ];
+        let mut tracks = Vec::new();
+        let mut streams = Vec::new();
+        for (i, (id, name, bits)) in cases.into_iter().enumerate() {
+            let kind = if i == 0 { "video" } else { "audio" };
+            let mut t = json!({"id":i,"type":kind,"properties":{"uid":100+i,"codec_id":id}});
+            let mut s = json!({"index":10-i,"codec_type":kind,"codec_name":name,"disposition":{"attached_pic":0}});
+            if let Some(bits) = bits {
+                t["properties"]["audio_bits_per_sample"] = json!(bits);
+                s["bits_per_sample"] = json!(bits);
+            }
+            tracks.push(t);
+            streams.push(s);
+        }
+        streams.reverse();
+        let (m, f) = roots(json!(tracks), json!(streams));
+        let inv = observe(&m, &f);
+        assert_eq!(inv.blockers, []);
+        for (i, t) in inv.tracks.iter().enumerate() {
+            let i = i as u32;
+            assert_eq!(t.mapping, unique(10 - i, if i == 0 { 0 } else { 5 - i }));
+        }
+    }
+
+    #[test]
+    fn incomplete_pcm_cannot_release_another_tracks_contested_stream() {
+        let (mut m, mut f) = roots(
+            json!([audio(0, 41), audio(1, 42)]),
+            json!([opus(1), opus(0)]),
+        );
+        for t in m["tracks"].as_array_mut().unwrap() {
+            t["properties"]["codec_id"] = json!("A_PCM/INT/LIT");
+            t["properties"]["audio_bits_per_sample"] = json!(16);
+        }
+        for s in f["streams"].as_array_mut().unwrap() {
+            s["codec_name"] = json!("pcm_s16le");
+            s["bits_per_sample"] = json!(16);
+        }
+        // Two correctly identified codecs still do not identify two tracks.
+        let ambiguous = Mapping::Ambiguous {
+            global_indices: vec![0, 1],
+        };
+        let inv = observe(&m, &f);
+        assert!(inv.tracks.iter().all(|t| t.mapping == ambiguous));
+        // One width is unknown. A distinct known width on the opposite side
+        // must not turn the other track's sole candidate into an exclusive claim.
+        f["streams"][0]["codec_name"] = json!("pcm_s24le");
+        f["streams"][0]["bits_per_sample"] = json!(24);
+        m["tracks"][1]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("audio_bits_per_sample");
+        let inv = observe(&m, &f);
+        assert_eq!(
+            inv.tracks[0].mapping,
+            Mapping::Ambiguous {
+                global_indices: vec![0]
+            }
+        );
+        assert_eq!(inv.tracks[1].mapping, ambiguous);
+        assert!(has(
+            &inv,
+            BlockerCode::MissingEvidence,
+            "mkvmerge.tracks[1].properties.audio_bits_per_sample"
+        ));
+
+        // A probe that disagrees with its own PCM codec name is not proof.
+        m["tracks"][1]["properties"]["audio_bits_per_sample"] = json!(24);
+        f["streams"][0]["bits_per_sample"] = json!(16);
+        let inv = observe(&m, &f);
+        assert_eq!(inv.tracks[0].mapping, ambiguous);
+        assert_eq!(
+            inv.tracks[1].mapping,
+            Mapping::Ambiguous {
+                global_indices: vec![1]
+            }
+        );
+        assert!(has(
+            &inv,
+            BlockerCode::MissingEvidence,
+            "ffprobe.streams[0].bits_per_sample"
+        ));
+    }
+
+    #[test]
+    fn flac_container_rate_and_decoder_rate_do_not_identify_a_track() {
+        let (mut m, mut f) = roots(
+            json!([audio(0, 41), audio(1, 42)]),
+            json!([opus(6), opus(7)]),
+        );
+        // Changing just the two Matroska SamplingFrequency values in a copy
+        // of a fixture swaps mkvmerge's declarations, not the FLAC streams.
+        for (i, (declared, decoded)) in [(48000, "44100"), (44100, "48000")].into_iter().enumerate()
+        {
+            let p = &mut m["tracks"][i]["properties"];
+            p["codec_id"] = json!("A_FLAC");
+            p["audio_sampling_frequency"] = json!(declared);
+            f["streams"][i]["codec_name"] = json!("flac");
+            f["streams"][i]["sample_rate"] = json!(decoded);
+        }
+        let inv = observe(&m, &f);
+        assert!(inv.tracks.iter().all(|t| t.mapping
+            == Mapping::Ambiguous {
+                global_indices: vec![6, 7]
+            }));
+        assert!(!inv.blockers.is_empty());
     }
 
     #[test]

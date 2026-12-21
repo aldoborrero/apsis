@@ -228,10 +228,24 @@ pub enum Advice {
     },
 }
 
+/// Optional, independently supported display/tag differences. Omitted values do
+/// not denote deletions. These observations are not parameters to `Advice`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MetadataSuggestions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language_ietf: Option<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Decision {
     pub advice: Advice,
     pub reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestions: Option<MetadataSuggestions>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -401,11 +415,32 @@ mod tests {
         let review = Decision {
             advice: Advice::Review,
             reasons: vec!["language_disagreement".into()],
+            suggestions: None,
         };
         assert_eq!(
             to_value(review).unwrap(),
             json!({"advice":{"action":"review"},"reasons":["language_disagreement"]})
         );
+    }
+
+    #[test]
+    fn metadata_differences_are_optional_and_not_review_arguments() {
+        for advice in [
+            json!({"action":"review"}),
+            json!({"action":"keep","name":null,"language":null,"language_ietf":null}),
+            json!({"action":"propose_exclusion","anchor_uid":"8"}),
+        ] {
+            let old = json!({"advice":advice,"reasons":[]});
+            let d: Decision = from_value(old.clone()).unwrap();
+            assert!(d.suggestions.is_none());
+            assert_eq!(to_value(d).unwrap(), old);
+        }
+        let wire = json!({"advice":{"action":"review"},"reasons":["existing_title"],
+            "suggestions":{"language":"eng"}});
+        let d: Decision = from_value(wire.clone()).unwrap();
+        assert_eq!(d.advice, Advice::Review);
+        assert_eq!(d.suggestions.as_ref().unwrap().name, None);
+        assert_eq!(to_value(d).unwrap(), wire);
     }
 
     #[test]

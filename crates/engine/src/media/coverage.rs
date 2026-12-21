@@ -1,0 +1,658 @@
+//! Advisory coverage of *declared metadata*, not dialogue, cue coverage or equivalence.
+//! Consume the language and policy reports generated for the inventory in this query.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use super::{
+    bindings::Bindings,
+    model::{
+        Advice, Decision, EvidenceState, Inventory, LanguageReport, PolicyReport, PolicyResult,
+        Role, SourceIdentity, TrackKind, TrackLanguage, TrackUid,
+    },
+    policy::{Protection, protection},
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Presence {
+    Observed,
+    #[default]
+    NotObserved,
+    Indeterminate,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Observation {
+    pub state: Presence,
+    pub uids: Vec<TrackUid>,
+}
+
+impl Observation {
+    fn finish(&mut self, uncertain: bool) {
+        self.state = if !self.uids.is_empty() {
+            Presence::Observed
+        } else if uncertain {
+            Presence::Indeterminate
+        } else {
+            Presence::NotObserved
+        };
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VariantCoverage {
+    /// All labelled audio, including commentary; not necessarily a primary dub.
+    pub audio: Observation,
+    /// Explicit, consistent full / forced labels without a competing special role.
+    pub full_subtitles: Observation,
+    pub forced_subtitles: Observation,
+    /// Special role labels or a policy protection without a named role. Read
+    /// the original language and policy rows for the distinct pieces of evidence.
+    pub special_subtitles: Vec<TrackUid>,
+    pub unknown_role_subtitles: Vec<TrackUid>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewKind {
+    Audio,
+    FullSubtitle,
+}
+
+/// One group, not a Cartesian product of possible pairs. Within each exact
+/// variant or across variants these tracks may merit comparison by a human.
+/// No preferred track, proof of duplication, exclusion, or executable selector.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewGroup {
+    pub kind: ReviewKind,
+    pub language: String,
+    pub by_variant: BTreeMap<String, Vec<TrackUid>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverageBlocker {
+    SourceMismatch,
+    UpstreamBlocked,
+    IncompleteJoin,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CoverageResult {
+    Blocked {
+        reason: CoverageBlocker,
+    },
+    Advisory {
+        /// Exact declared base-region, not a fallback hierarchy. In particular
+        /// es-MX does not attest a literal es-419 declaration (nor vice versa).
+        by_declared_variant: BTreeMap<String, VariantCoverage>,
+        /// UIDs that might affect Spanish coverage; kept once, not repeated in
+        /// every variant. Includes contradictory evidence and unqualified `spa`.
+        unresolved_audio: Vec<TrackUid>,
+        unresolved_subtitles: Vec<TrackUid>,
+        review_groups: Vec<ReviewGroup>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverageReport {
+    pub source: SourceIdentity,
+    pub result: CoverageResult,
+}
+
+/// Summarize existing observations, never reinterpret a raw title, flag or ISO tag.
+/// A blocked report offers neither partial negatives nor comparison groups.
+#[must_use]
+pub fn analyze_coverage(
+    inventory: &Inventory,
+    labels: &LanguageReport,
+    policy: &PolicyReport,
+) -> CoverageReport {
+    CoverageReport {
+        source: inventory.source.clone(),
+        result: summarize(inventory, labels, policy)
+            .unwrap_or_else(|reason| CoverageResult::Blocked { reason }),
+    }
+}
+
+// Project the existing labels; never manufacture a role from a missing flag.
+fn observe(
+    uid: TrackUid,
+    lang: &TrackLanguage,
+    decision: &Decision,
+    audio: bool,
+    protection: Protection,
+    spanish: Option<&mut VariantCoverage>,
+) -> Option<ReviewKind> {
+    let roles = || lang.title_roles.iter().chain(&lang.flag_roles).copied();
+    let full = roles().any(|r| r == Role::Full);
+    let protected = protection != Protection::None;
+    let plain_full = full && !protected;
+    if let Some(v) = spanish {
+        let uids = if audio {
+            &mut v.audio.uids
+        } else if plain_full {
+            &mut v.full_subtitles.uids
+        } else if protection == Protection::ForcedOnly && !full {
+            &mut v.forced_subtitles.uids
+        } else if protected {
+            &mut v.special_subtitles
+        } else {
+            &mut v.unknown_role_subtitles
+        };
+        uids.push(uid);
+    }
+    // A name collision is a reason for comparison, never to choose a winner.
+    // Never present a protected track or an exclusion as a duplicate candidate.
+    let comparable = matches!(&decision.advice, Advice::Keep { .. })
+        || (matches!(&decision.advice, Advice::Review) && decision.reasons == ["name_collision"]);
+    if !comparable || protected {
+        None
+    } else if audio {
+        Some(ReviewKind::Audio)
+    } else {
+        plain_full.then_some(ReviewKind::FullSubtitle)
+    }
+}
+
+fn summarize(
+    inventory: &Inventory,
+    labels: &LanguageReport,
+    policy: &PolicyReport,
+) -> Result<CoverageResult, CoverageBlocker> {
+    if inventory.source != labels.source || inventory.source != policy.source {
+        return Err(CoverageBlocker::SourceMismatch);
+    }
+    let PolicyResult::Advisory { by_uid: decisions } = &policy.result else {
+        return Err(CoverageBlocker::UpstreamBlocked);
+    };
+    if !inventory.blockers.is_empty() || !labels.blockers.is_empty() {
+        return Err(CoverageBlocker::UpstreamBlocked);
+    }
+    let mut blockers = vec![];
+    let bindings = Bindings::new(inventory, &mut blockers);
+    if !blockers.is_empty() {
+        return Err(CoverageBlocker::IncompleteJoin);
+    }
+
+    let mut by_declared_variant = BTreeMap::from([
+        ("es-ES".to_owned(), VariantCoverage::default()),
+        ("es-419".to_owned(), VariantCoverage::default()),
+    ]);
+    let mut unresolved_audio = Vec::new();
+    let mut unresolved_subtitles = Vec::new();
+    let mut groups = BTreeMap::<(ReviewKind, &str), BTreeMap<String, Vec<TrackUid>>>::new();
+    let mut rows = 0;
+    // Bindings iterates by UID, so both group order and member order are stable.
+    for (uid, stream) in bindings.streams {
+        let audio = match stream.kind {
+            TrackKind::Audio => true,
+            TrackKind::Subtitle => false,
+            _ => continue,
+        };
+        let lang = labels
+            .by_uid
+            .get(&uid)
+            .ok_or(CoverageBlocker::IncompleteJoin)?;
+        let decision = decisions.get(&uid).ok_or(CoverageBlocker::IncompleteJoin)?;
+        rows += 1;
+        let base = lang
+            .language
+            .as_deref()
+            .filter(|_| lang.state == EvidenceState::Consistent);
+        let Some(base) = base.filter(|b| *b != "es" || lang.region.is_some()) else {
+            if audio {
+                unresolved_audio.push(uid);
+            } else {
+                unresolved_subtitles.push(uid);
+            }
+            continue;
+        };
+        let variant = match &lang.region {
+            Some(r) => format!("{base}-{r}"),
+            None => base.to_owned(),
+        };
+        let spanish =
+            (base == "es").then(|| by_declared_variant.entry(variant.clone()).or_default());
+        let track = &inventory.tracks[bindings.tracks[&uid].expect("unique binding")];
+        if let Some(kind) = observe(
+            uid,
+            lang,
+            decision,
+            audio,
+            protection(track, stream, lang),
+            spanish,
+        ) {
+            groups
+                .entry((kind, base))
+                .or_default()
+                .entry(variant)
+                .or_default()
+                .push(uid);
+        }
+    }
+    if rows != labels.by_uid.len() || rows != decisions.len() {
+        return Err(CoverageBlocker::IncompleteJoin);
+    }
+    for v in by_declared_variant.values_mut() {
+        v.audio.finish(!unresolved_audio.is_empty());
+        let uncertain_role = !unresolved_subtitles.is_empty()
+            || !v.unknown_role_subtitles.is_empty()
+            || !v.special_subtitles.is_empty();
+        v.full_subtitles.finish(uncertain_role);
+        v.forced_subtitles.finish(uncertain_role);
+    }
+    let review_groups = groups
+        .into_iter()
+        .filter_map(|((kind, language), by_variant)| {
+            let multiple = by_variant.len() > 1 || by_variant.values().any(|uids| uids.len() > 1);
+            multiple.then(|| ReviewGroup {
+                kind,
+                language: language.into(),
+                by_variant,
+            })
+        })
+        .collect();
+    Ok(CoverageResult::Advisory {
+        by_declared_variant,
+        unresolved_audio,
+        unresolved_subtitles,
+        review_groups,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::{
+        languages::analyze_languages,
+        model::{Blocker, BlockerCode, LibraryKind, Mapping, Metadata, Stream, Track},
+        policy::advise,
+    };
+    use serde_json::{Value, json};
+    use std::num::NonZeroU64;
+
+    fn uid(n: u64) -> TrackUid {
+        TrackUid(NonZeroU64::new(n).unwrap())
+    }
+
+    fn fixture() -> Inventory {
+        Inventory {
+            source: SourceIdentity {
+                device: 1,
+                inode: 2,
+                size: 3,
+                mtime_ns: 4,
+                ctime_ns: 5,
+            },
+            tracks: vec![],
+            streams: vec![],
+            mkvmerge: Metadata::default(),
+            ffprobe: Metadata::default(),
+            blockers: vec![],
+        }
+    }
+
+    fn meta(v: Value) -> Metadata {
+        let Value::Object(m) = v else {
+            panic!("expected object")
+        };
+        Metadata(m)
+    }
+
+    fn add(inv: &mut Inventory, id: u64, audio: bool, props: Value) {
+        let index = u32::try_from(inv.tracks.len()).unwrap();
+        let kind = if audio {
+            TrackKind::Audio
+        } else {
+            TrackKind::Subtitle
+        };
+        inv.tracks.push(Track {
+            uid: Some(uid(id)),
+            mkvmerge_id: Some(index),
+            kind,
+            mapping: Mapping::Unique {
+                global_index: index,
+                type_index: index,
+            },
+            mkvmerge: meta(json!({"properties":props})),
+        });
+        inv.streams.push(Stream {
+            global_index: Some(index),
+            kind,
+            ffprobe: meta(json!({
+                "codec_type": if audio { "audio" } else { "subtitle" },
+                "codec_name": if audio { "aac" } else { "subrip" },
+                "channels":2, "channel_layout":"stereo",
+            })),
+        });
+    }
+
+    fn reports(inv: &Inventory) -> (LanguageReport, PolicyReport) {
+        let labels = analyze_languages(inv);
+        let policy = advise(inv, &labels, LibraryKind::Movie);
+        (labels, policy)
+    }
+
+    fn analyze(inv: &Inventory) -> CoverageResult {
+        let (labels, policy) = reports(inv);
+        analyze_coverage(inv, &labels, &policy).result
+    }
+
+    #[test]
+    fn country_macroregion_and_audio_are_not_interchangeable() {
+        let mut inv = fixture();
+        add(
+            &mut inv,
+            1,
+            false,
+            json!({"language_ietf":"es-MX","track_name":"Full"}),
+        );
+        add(
+            &mut inv,
+            2,
+            false,
+            json!({"language_ietf":"es-ES","forced_track":true}),
+        );
+        add(&mut inv, 3, true, json!({"language_ietf":"es-419"}));
+        let CoverageResult::Advisory {
+            by_declared_variant: v,
+            review_groups,
+            ..
+        } = analyze(&inv)
+        else {
+            panic!()
+        };
+        assert_eq!(v["es-ES"].forced_subtitles.uids, [uid(2)]);
+        assert_eq!(v["es-ES"].full_subtitles.state, Presence::NotObserved);
+        assert_eq!(v["es-MX"].full_subtitles.uids, [uid(1)]);
+        assert_eq!(v["es-MX"].forced_subtitles.state, Presence::NotObserved);
+        assert_eq!(v["es-419"].audio.state, Presence::Observed);
+        assert_eq!(v["es-419"].full_subtitles.state, Presence::NotObserved);
+        assert!(review_groups.is_empty());
+    }
+
+    #[test]
+    fn roleless_and_special_are_not_full_or_forced_by_default() {
+        let mut inv = fixture();
+        for (i, prop) in [
+            json!({"forced_track":false}),
+            json!({"flag_hearing_impaired":true}),
+            json!({"track_name":"Signs & Songs"}),
+            json!({"flag_commentary":true}),
+            json!({"flag_future":true}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut props = prop;
+            props["language_ietf"] = json!("es-ES");
+            add(&mut inv, i as u64 + 1, false, props);
+        }
+        let CoverageResult::Advisory {
+            by_declared_variant: v,
+            review_groups,
+            ..
+        } = analyze(&inv)
+        else {
+            panic!()
+        };
+        assert_eq!(v["es-ES"].unknown_role_subtitles, [uid(1)]);
+        assert_eq!(
+            v["es-ES"].special_subtitles,
+            [uid(2), uid(3), uid(4), uid(5)]
+        );
+        assert_eq!(v["es-ES"].full_subtitles.state, Presence::Indeterminate);
+        assert_eq!(v["es-ES"].forced_subtitles.state, Presence::Indeterminate);
+        assert_eq!(v["es-419"].full_subtitles.state, Presence::NotObserved);
+        assert!(review_groups.is_empty());
+    }
+
+    #[test]
+    fn mixed_protections_do_not_become_plain_forced_or_full() {
+        let mut inv = fixture();
+        add(
+            &mut inv,
+            1,
+            false,
+            json!({"language_ietf":"es-ES", "forced_track":true}),
+        );
+        inv.streams[0]
+            .ffprobe
+            .0
+            .insert("disposition".into(), json!({"forced":1, "lyrics":1}));
+        add(&mut inv, 2, false, json!({"track_name":"Full"}));
+        inv.streams[1]
+            .ffprobe
+            .0
+            .insert("tags".into(), json!({"language":"es-ES"}));
+        inv.streams[1]
+            .ffprobe
+            .0
+            .insert("disposition".into(), json!({"lyrics":1}));
+        let (labels, policy) = reports(&inv);
+        let PolicyResult::Advisory { by_uid } = &policy.result else {
+            panic!()
+        };
+        assert_eq!(by_uid[&uid(2)].reasons, ["undeclared_language"]);
+        let CoverageResult::Advisory {
+            by_declared_variant: v,
+            review_groups,
+            ..
+        } = analyze_coverage(&inv, &labels, &policy).result
+        else {
+            panic!()
+        };
+        let es = &v["es-ES"];
+        assert_eq!(es.special_subtitles, [uid(1), uid(2)]);
+        assert_eq!(es.full_subtitles.state, Presence::Indeterminate);
+        assert_eq!(es.forced_subtitles.state, Presence::Indeterminate);
+        assert!(review_groups.is_empty());
+        for id in [3, 4] {
+            add(
+                &mut inv,
+                id,
+                false,
+                json!({"language_ietf":"es-ES", "track_name":"Full"}),
+            );
+        }
+        let CoverageResult::Advisory { review_groups, .. } = analyze(&inv) else {
+            panic!()
+        };
+        assert_eq!(review_groups.len(), 1);
+        assert_eq!(review_groups[0].by_variant["es-ES"], [uid(3), uid(4)]);
+    }
+
+    #[test]
+    fn uncertainty_is_not_absence_and_no_neighbour_supplies_a_region() {
+        let mut inv = fixture();
+        add(
+            &mut inv,
+            1,
+            false,
+            json!({"language":"spa", "track_name":"Castellano Full"}),
+        );
+        add(
+            &mut inv,
+            2,
+            false,
+            json!({"language":"eng", "language_ietf":"es-419"}),
+        );
+        add(
+            &mut inv,
+            3,
+            false,
+            json!({"language_ietf":"es-ES", "track_name":"Full"}),
+        );
+        add(&mut inv, 4, true, json!({"language":"und"}));
+        add(&mut inv, 5, true, json!({"language":"jpn"}));
+        let CoverageResult::Advisory {
+            by_declared_variant: v,
+            unresolved_audio,
+            unresolved_subtitles,
+            review_groups,
+        } = analyze(&inv)
+        else {
+            panic!()
+        };
+        assert_eq!(unresolved_subtitles, [uid(1), uid(2)]);
+        assert_eq!(unresolved_audio, [uid(4)]);
+        assert_eq!(v["es-ES"].full_subtitles.uids, [uid(3)]);
+        assert_eq!(v["es-ES"].full_subtitles.state, Presence::Observed);
+        for variant in ["es-ES", "es-419"] {
+            assert_eq!(v[variant].forced_subtitles.state, Presence::Indeterminate);
+            assert_eq!(v[variant].audio.state, Presence::Indeterminate);
+        }
+        assert_eq!(v["es-419"].full_subtitles.state, Presence::Indeterminate);
+        assert!(review_groups.is_empty());
+    }
+
+    #[test]
+    fn grouped_alternatives_preserve_exact_regions_and_never_emit_pairs() {
+        let mut inv = fixture();
+        for i in (1..=96).rev() {
+            add(
+                &mut inv,
+                i,
+                false,
+                json!({"language_ietf": if i%2==0 {"es-ES"} else {"es-MX"}, "track_name":"Full"}),
+            );
+        }
+        // Same base, but one is special and one has no explicit subtitle role.
+        add(
+            &mut inv,
+            98,
+            false,
+            json!({"language_ietf":"es-MX", "forced_track":true}),
+        );
+        add(&mut inv, 99, false, json!({"language_ietf":"es-MX"}));
+        add(&mut inv, u64::MAX, true, json!({"language_ietf":"en-GB"}));
+        add(&mut inv, 97, true, json!({"language_ietf":"en-GB"}));
+        let first = analyze(&inv);
+        inv.tracks.reverse();
+        inv.streams.reverse();
+        assert_eq!(analyze(&inv), first);
+        let CoverageResult::Advisory { review_groups, .. } = first else {
+            panic!()
+        };
+        let [audio, subs] = review_groups.as_slice() else {
+            panic!()
+        };
+        assert_eq!((audio.kind, &*audio.language), (ReviewKind::Audio, "en"));
+        assert_eq!(audio.by_variant["en-GB"], [uid(97), uid(u64::MAX)]);
+        assert_eq!(
+            serde_json::to_value(audio).unwrap()["by_variant"]["en-GB"][1],
+            u64::MAX.to_string()
+        );
+        assert_eq!(
+            (subs.kind, &*subs.language),
+            (ReviewKind::FullSubtitle, "es")
+        );
+        assert_eq!(
+            subs.by_variant["es-MX"],
+            (1..=95).step_by(2).map(uid).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            subs.by_variant["es-ES"],
+            (2..=96).step_by(2).map(uid).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn review_groups_do_not_promote_policy_reviews_or_exclusions() {
+        let mut inv = fixture();
+        for id in 1..=4 {
+            add(
+                &mut inv,
+                id,
+                false,
+                json!({"language_ietf":"es-ES", "track_name":"Full"}),
+            );
+        }
+        let (labels, mut policy) = reports(&inv);
+        let PolicyResult::Advisory { by_uid } = &mut policy.result else {
+            panic!()
+        };
+        by_uid.get_mut(&uid(2)).unwrap().advice = Advice::ProposeExclusion { anchor_uid: uid(1) };
+        let review = by_uid.get_mut(&uid(3)).unwrap();
+        review.advice = Advice::Review;
+        review.reasons = vec!["existing_title".into()];
+        let CoverageResult::Advisory {
+            review_groups,
+            by_declared_variant: v,
+            ..
+        } = analyze_coverage(&inv, &labels, &policy).result
+        else {
+            panic!()
+        };
+        assert_eq!(review_groups[0].by_variant["es-ES"], [uid(1), uid(4)]);
+        assert_eq!(
+            v["es-ES"].full_subtitles.uids,
+            [uid(1), uid(2), uid(3), uid(4)]
+        );
+    }
+
+    #[test]
+    fn structural_blockers_never_yield_partial_coverage() {
+        let mut original = fixture();
+        add(
+            &mut original,
+            1,
+            false,
+            json!({"language_ietf":"es-ES", "track_name":"Full"}),
+        );
+        for case in 0..8 {
+            let mut inv = original.clone();
+            let (mut lang, mut policy) = reports(&inv);
+            let reason = match case {
+                0 => {
+                    inv.source.size += 1;
+                    CoverageBlocker::SourceMismatch
+                }
+                1 => {
+                    policy.source.inode += 1;
+                    CoverageBlocker::SourceMismatch
+                }
+                2 => {
+                    lang.by_uid.clear();
+                    CoverageBlocker::IncompleteJoin
+                }
+                3 => {
+                    let PolicyResult::Advisory { by_uid } = &mut policy.result else {
+                        panic!()
+                    };
+                    let row = by_uid[&uid(1)].clone();
+                    by_uid.insert(uid(99), row);
+                    CoverageBlocker::IncompleteJoin
+                }
+                4 => {
+                    policy.result = PolicyResult::Blocked { blockers: vec![] };
+                    CoverageBlocker::UpstreamBlocked
+                }
+                5 => {
+                    inv.tracks[0].uid = None;
+                    CoverageBlocker::IncompleteJoin
+                }
+                6 => {
+                    inv.tracks[0].mapping = Mapping::Missing;
+                    CoverageBlocker::IncompleteJoin
+                }
+                _ => {
+                    lang.blockers.push(Blocker {
+                        code: BlockerCode::MissingEvidence,
+                        uid: None,
+                        field: "format".into(),
+                    });
+                    CoverageBlocker::UpstreamBlocked
+                }
+            };
+            assert_eq!(
+                analyze_coverage(&inv, &lang, &policy).result,
+                CoverageResult::Blocked { reason }
+            );
+        }
+    }
+}

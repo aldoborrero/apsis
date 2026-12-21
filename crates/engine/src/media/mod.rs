@@ -1,6 +1,7 @@
 //! Read-only Matroska metadata contracts, independent of the legacy planner.
 
 mod bindings;
+pub mod coverage;
 pub mod inventory;
 mod iso;
 pub mod languages;

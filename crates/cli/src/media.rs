@@ -4,8 +4,10 @@ use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use apsis_engine::media::{
-    inventory, languages,
-    model::{Capture, InventoryError, LibraryKind, SourceIdentity},
+    coverage, inventory, languages,
+    model::{
+        BlockerCode, Capture, Inventory, InventoryError, LibraryKind, SourceIdentity, TrackKind,
+    },
     policy, preservation,
 };
 use serde_json::{Value, json};
@@ -84,7 +86,12 @@ fn validate(source: &SourceIdentity, file: &File, paths: [&Path; 2]) -> Result<(
     Ok(())
 }
 
-async fn capture(tool: &str, args: &[&str], file: &File) -> Result<String, Error> {
+async fn capture(
+    tool: &str,
+    args: &[&str],
+    file: &File,
+    diagnostic_max: usize,
+) -> Result<(Vec<u8>, Vec<u8>), Error> {
     // Only the pinned, read-only descriptor is passed as stdin, never caller
     // input. Opening FD as a file supplies seeking and a fresh file offset.
     let mut cmd = Command::new(tool);
@@ -97,24 +104,66 @@ async fn capture(tool: &str, args: &[&str], file: &File) -> Result<String, Error
         .env("LC_ALL", "C")
         .env("HOME", "/dev/null")
         .env("XDG_CONFIG_HOME", "/dev/null");
-    let bytes = probe::capture(cmd, true).await.map_err(|e| match e {
-        Error::ProbeUnavailable => Error::MediaTool(
-            "media_unavailable",
-            "Cannot start the required metadata tool.",
-        ),
-        Error::ProbeFailed => Error::MediaTool(
-            "media_failed",
-            "A metadata tool failed or reported diagnostics.",
-        ),
-        Error::ProbeTimeout => {
-            Error::MediaTool("media_timeout", "A metadata tool exceeded its deadline.")
+    probe::capture(cmd, Some(diagnostic_max))
+        .await
+        .map_err(|e| match e {
+            Error::ProbeUnavailable => Error::MediaTool(
+                "media_unavailable",
+                "Cannot start the required metadata tool.",
+            ),
+            Error::ProbeFailed => Error::MediaFailed,
+            Error::ProbeTimeout => {
+                Error::MediaTool("media_timeout", "A metadata tool exceeded its deadline.")
+            }
+            Error::ProbeLimit => {
+                Error::MediaTool("media_limit", "A metadata tool exceeded its output limit.")
+            }
+            _ => e,
+        })
+}
+
+// Entire byte string: no trimming, lossy UTF-8 conversion, substring match,
+// repeated line, tool name from stderr, or unbounded pointer spelling.
+const MP3_PREFIX: &[u8] = b"[mp3float @ 0x";
+const MP3_SUFFIX: &[u8] = b"] Header missing";
+const DIAGNOSTIC_MAX: usize = MP3_PREFIX.len() + 16 + MP3_SUFFIX.len() + 2;
+
+fn mp3_header_missing(stderr: &[u8]) -> bool {
+    let line = stderr
+        .strip_suffix(b"\r\n")
+        .or_else(|| stderr.strip_suffix(b"\n"))
+        .unwrap_or(stderr);
+    line.strip_prefix(MP3_PREFIX)
+        .and_then(|v| v.strip_suffix(MP3_SUFFIX))
+        .is_some_and(|addr| {
+            (1..=16).contains(&addr.len()) && addr.iter().all(u8::is_ascii_hexdigit)
+        })
+}
+
+// Translate a *specific existing engine blocker*, never classify the streams
+// again (especially covers and attachments). The integer in this provenance
+// path is the array row, not ffprobe's global stream index.
+fn unknown_stream_codec(inventory: &Inventory) -> bool {
+    inventory.blockers.iter().any(|b| {
+        if b.code != BlockerCode::MissingEvidence {
+            return false;
         }
-        Error::ProbeLimit => {
-            Error::MediaTool("media_limit", "A metadata tool exceeded its output limit.")
-        }
-        _ => e,
-    })?;
-    String::from_utf8(bytes).map_err(|_| Error::MediaMetadata)
+        let Some(row) = b
+            .field
+            .strip_prefix("ffprobe.streams[")
+            .and_then(|s| s.strip_suffix("].codec_name"))
+            .and_then(|s| s.parse::<usize>().ok())
+            .and_then(|i| inventory.streams.get(i))
+        else {
+            return false;
+        };
+        // Missing or explicitly unidentified is not the same as a malformed
+        // numeric/object codec name. Leave the latter as generic missing evidence.
+        matches!(
+            row.ffprobe.0.get("codec_name"),
+            None | Some(Value::Null | Value::String(_))
+        )
+    })
 }
 
 pub(super) async fn inspect(path: &Path, library: LibraryKind) -> Result<Value, Error> {
@@ -139,9 +188,10 @@ pub(super) async fn inspect(path: &Path, library: LibraryKind) -> Result<Value, 
     let check = || validate(&source, &file, [path, &resolved]);
     check()?;
     matroska(&file).ok_or(Error::MediaType)?;
-    let mkv = capture("mkvmerge", &["-J"], &file).await?;
+    let (mkv, _) = capture("mkvmerge", &["-J"], &file, 0).await?;
+    let mkv = std::str::from_utf8(&mkv).map_err(|_| Error::MediaMetadata)?;
     check()?;
-    let ff = capture(
+    let (ff, stderr) = capture(
         "ffprobe",
         &[
             "-v",
@@ -158,28 +208,62 @@ pub(super) async fn inspect(path: &Path, library: LibraryKind) -> Result<Value, 
             "-i",
         ],
         &file,
+        DIAGNOSTIC_MAX,
     )
     .await?;
     check()?;
+    let mp3 = mp3_header_missing(&stderr);
+    if !stderr.is_empty() && !mp3 {
+        return Err(Error::MediaFailed);
+    }
     let inventory = inventory::build_inventory(
         Capture {
             source: &source,
-            json: &mkv,
+            json: mkv,
         },
         Capture {
             source: &source,
-            json: &ff,
+            json: std::str::from_utf8(&ff).map_err(|_| {
+                if mp3 {
+                    Error::MediaFailed
+                } else {
+                    Error::MediaMetadata
+                }
+            })?,
         },
     )
     .map_err(|e| match e {
         InventoryError::SourceMismatch => Error::SourceChanged,
+        // stderr was already a transport failure in v1. A failure to corroborate
+        // that diagnostic must never turn it into a metadata error or a blocker.
+        _ if mp3 => Error::MediaFailed,
         InventoryError::OutOfScope => Error::MediaType,
         _ => Error::MediaMetadata,
     })?;
+    if mp3 {
+        // Do not turn malformed/mixed evidence into a cacheable terminal
+        // outcome. A failed probe never produces an advisory or partial result.
+        let has_mp3 = inventory.streams.iter().any(|s| {
+            s.kind == TrackKind::Audio
+                && s.ffprobe.0.get("codec_name").and_then(Value::as_str) == Some("mp3")
+        });
+        return Err(if inventory.blockers.is_empty() && has_mp3 {
+            Error::Mp3HeaderMissing(source)
+        } else {
+            Error::MediaFailed
+        });
+    }
+    let unknown_codec = unknown_stream_codec(&inventory);
     let labels = languages::analyze_languages(&inventory);
     let advice = policy::advise(&inventory, &labels, library);
+    let coverage = coverage::analyze_coverage(&inventory, &labels, &advice);
     let manifest = preservation::manifest(inventory);
-    Ok(
-        json!({"input":name, "mode":"media_v1", "manifest":manifest, "languages":labels, "policy":advice}),
-    )
+    let mut result = json!({
+        "input": name, "mode": "media_v1", "manifest": manifest,
+        "languages": labels, "policy": advice, "coverage": coverage
+    });
+    if unknown_codec {
+        result["probe_blocker"] = json!("unknown_stream_codec");
+    }
+    Ok(result)
 }

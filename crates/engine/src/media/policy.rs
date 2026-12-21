@@ -6,7 +6,8 @@ use serde_json::Value;
 
 use super::model::{
     Advice, Blocker, BlockerCode, Decision, EvidenceState, Inventory, LanguageReport, LibraryKind,
-    Mapping, PolicyReport, PolicyResult, Role, Stream, Track, TrackKind, TrackLanguage, TrackUid,
+    Mapping, MetadataSuggestions, PolicyReport, PolicyResult, Role, Stream, Track, TrackKind,
+    TrackLanguage, TrackUid,
 };
 
 type Rows<'a> = BTreeMap<TrackUid, (&'a Track, &'a Stream, &'a TrackLanguage)>;
@@ -85,6 +86,7 @@ fn review(reason: &str) -> Decision {
     Decision {
         advice: Advice::Review,
         reasons: vec![reason.into()],
+        suggestions: None,
     }
 }
 
@@ -145,32 +147,51 @@ fn label(lang: &TrackLanguage) -> Option<(&'static str, &'static str)> {
     })
 }
 
-fn audio_name(label: &str, stream: &Stream) -> Option<String> {
+// The first spelling is used for display; the others are whole-title components
+// that express the same observed fact. No object audio or DTS profile aliases.
+struct AudioFormat {
+    codec: &'static [&'static str],
+    layout: &'static [&'static str],
+}
+
+fn audio_format(stream: &Stream) -> Option<AudioFormat> {
     let ff = &stream.ffprobe.0;
-    let codec = match ff.get("codec_name")?.as_str()? {
-        "aac" => "AAC",
-        "ac3" => "AC-3",
-        "eac3" => "E-AC-3",
-        "truehd" => "TrueHD",
-        "flac" => "FLAC",
-        "dts" => "DTS",
-        "opus" => "Opus",
-        "vorbis" => "Vorbis",
-        "mp3" => "MP3",
+    let codec: &[_] = match ff.get("codec_name")?.as_str()? {
+        "aac" => &["AAC"],
+        "ac3" => &["AC-3", "AC3", "Dolby Digital", "DD"],
+        "eac3" => &[
+            "E-AC-3",
+            "EAC3",
+            "E-AC3",
+            "Dolby Digital Plus",
+            "DD+",
+            "DDP",
+        ],
+        "truehd" => &["TrueHD", "Dolby TrueHD"],
+        "flac" => &["FLAC"],
+        "dts" => &["DTS"],
+        "opus" => &["Opus"],
+        "vorbis" => &["Vorbis"],
+        "mp3" => &["MP3"],
         _ => return None,
     };
     // Match a reported layout AND count. Never derive LFE, profiles or objects.
-    let layout = match (
+    let layout: &[_] = match (
         ff.get("channel_layout")?.as_str()?,
         ff.get("channels")?.as_u64()?,
     ) {
-        ("mono", 1) => "1.0",
-        ("stereo", 2) => "2.0",
-        ("5.1" | "5.1(side)", 6) => "5.1",
-        ("7.1", 8) => "7.1",
+        ("mono", 1) => &["1.0", "mono"],
+        ("stereo", 2) => &["2.0", "stereo"],
+        ("5.1" | "5.1(side)", 6) => &["5.1"],
+        ("7.1", 8) => &["7.1"],
         _ => return None,
     };
-    Some(format!("{label} ({codec} {layout})"))
+    Some(AudioFormat { codec, layout })
+}
+
+fn audio_name(label: &str, stream: &Stream) -> Option<String> {
+    let f = audio_format(stream)?;
+    Some(format!("{label} ({} {})", f.codec[0], f.layout[0]))
 }
 
 // After the role/metadata veto, require *positive* evidence for an ordinary,
@@ -203,21 +224,47 @@ fn ordinary(track: &Track, stream: &Stream, allow_default: bool) -> bool {
         && ["captions", "lyrics", "karaoke"].iter().all(|k| d.get(*k).and_then(Value::as_u64) == Some(0))
 }
 
-fn protected_metadata(track: &Track, stream: &Stream) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Protection {
+    None,
+    ForcedOnly,
+    Special,
+}
+
+/// Shared by advice and coverage. A forced bit does not cancel other protections;
+/// unknown/invalid active metadata is never evidence for an ordinary subtitle.
+pub(super) fn protection(track: &Track, stream: &Stream, lang: &TrackLanguage) -> Protection {
+    let roles = || lang.title_roles.iter().chain(&lang.flag_roles);
     let p = props(track);
-    p.get("enabled_track")
+    let d = stream.ffprobe.0.get("disposition");
+    let forced = p["forced_track"].as_bool() == Some(true)
+        || d.is_some_and(|v| v["forced"].as_u64() == Some(1))
+        || roles().any(|r| *r == Role::Forced);
+    let special = p
+        .get("enabled_track")
         .is_some_and(|v| v.as_bool() != Some(true))
+        || p.get("forced_track").is_some_and(|v| !v.is_boolean())
         || p.as_object().is_some_and(|o| {
-            o.iter().any(|(k, v)| {
-                (k == "forced_track" || k.starts_with("flag_")) && v.as_bool() != Some(false)
-            })
+            o.iter()
+                .any(|(k, v)| k.starts_with("flag_") && v.as_bool() != Some(false))
         })
-        || stream.ffprobe.0.get("disposition").is_some_and(|v| {
+        || d.is_some_and(|v| {
             v.as_object().is_none_or(|o| {
-                o.iter()
-                    .any(|(k, v)| k != "default" && v.as_u64() != Some(0))
+                o.iter().any(|(k, v)| match k.as_str() {
+                    "default" => false,
+                    "forced" => !matches!(v.as_u64(), Some(0 | 1)),
+                    _ => v.as_u64() != Some(0),
+                })
             })
         })
+        || roles().any(|r| !matches!(r, Role::Full | Role::Forced));
+    if special {
+        Protection::Special
+    } else if forced {
+        Protection::ForcedOnly
+    } else {
+        Protection::None
+    }
 }
 
 fn plain_title(name: &Value) -> bool {
@@ -236,6 +283,12 @@ fn region_supported(lang: &TrackLanguage, base: &str) -> bool {
         .into_iter()
         .flatten()
         .any(|tag| tag.eq_ignore_ascii_case(&expected))
+}
+
+fn compatible_iso(lang: &TrackLanguage, expected: &str) -> bool {
+    lang.iso639
+        .as_deref()
+        .is_none_or(|s| s.eq_ignore_ascii_case(expected))
 }
 
 #[derive(Default)]
@@ -266,13 +319,7 @@ fn decide(
     {
         return review("undeclared_language");
     }
-    if protected_metadata(track, stream)
-        || lang
-            .title_roles
-            .iter()
-            .chain(&lang.flag_roles)
-            .any(|role| *role != Role::Full)
-    {
+    if protection(track, stream, lang) != Protection::None {
         return review("protected_role");
     }
     let subtitle = track.kind == TrackKind::Subtitle;
@@ -300,15 +347,12 @@ fn decide(
                     language_ietf: None,
                 },
                 reasons: vec!["preserve_audio".into()],
+                suggestions: None,
             }
         };
     };
     // Don't turn unspecified ISO or title-only region hints into verified tags.
-    if lang
-        .iso639
-        .as_deref()
-        .is_some_and(|s| !s.eq_ignore_ascii_case(iso))
-    {
+    if !compatible_iso(lang, iso) {
         return review("unverified_language_tag");
     }
     if !region_supported(lang, base) {
@@ -345,6 +389,7 @@ fn decide(
             language: lang.iso639.is_none().then(|| iso.into()),
             language_ietf: ietf.then(|| base.into()),
         },
+        suggestions: None,
         reasons: vec![
             if !subtitle {
                 "preserve_audio"
@@ -358,35 +403,236 @@ fn decide(
     }
 }
 
-fn name_key(s: &str) -> String {
-    s.trim().to_lowercase()
-}
-
-fn avoid_collisions(inv: &Inventory, decisions: &mut BTreeMap<TrackUid, Decision>) {
-    // Include incumbents even on a reviewed track or auxiliary stream. No UID
-    // suffixes and no assumption that another proposal will free up a name.
-    let existing: BTreeSet<_> = inv
-        .tracks
-        .iter()
-        .filter_map(|t| props(t).get("track_name"))
-        .chain(inv.streams.iter().flat_map(|s| probe_tags(s, "title")))
-        .filter_map(Value::as_str)
-        .map(name_key)
-        .collect();
-    let mut proposed = BTreeSet::new();
-    let mut collisions = existing;
-    for d in decisions.values() {
-        if let Advice::Keep { name: Some(n), .. } = &d.advice {
-            let key = name_key(n);
-            if !proposed.insert(key.clone()) {
-                collisions.insert(key);
+// Match the *whole* short title against facts on this UID. A matching word
+// buried in an edition/role/profile is not enough. This is a display grammar,
+// not a source of language, region, role, codec or layout evidence.
+fn technical_title(title: &str, display: &str, stream: &Stream) -> bool {
+    if title.len() > 128 {
+        return false;
+    }
+    let language: &[&str] = match display {
+        "Inglés" => &["inglés", "ingles", "english", "eng", "en"],
+        "Japonés" => &["japonés", "japones", "japanese", "日本語", "jpn", "ja"],
+        "Español" => &["español", "espanol", "spanish", "castellano", "spa", "es"],
+        "Español Latino" => &[
+            "español latino",
+            "latino",
+            "español",
+            "espanol",
+            "spanish",
+            "spa",
+            "es",
+        ],
+        _ => return false,
+    };
+    let (codec, layout): (&[&str], &[&str]) = if let Some(f) = audio_format(stream) {
+        (f.codec, f.layout)
+    } else {
+        let codec: &[_] = match stream.ffprobe.0.get("codec_name").and_then(Value::as_str) {
+            Some("subrip") => &["subrip", "srt"],
+            Some("ass") => &["ass"],
+            Some("hdmv_pgs_subtitle") => &["pgs"],
+            _ => &[],
+        };
+        (codec, &[])
+    };
+    let normalized = title.to_lowercase().replace(['(', ')', '[', ']', '|'], " ");
+    let normalized = normalized
+        .split_whitespace()
+        .filter(|w| *w != "-")
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut remaining = normalized.as_str();
+    let mut groups = [language, codec, layout];
+    while !remaining.is_empty() {
+        let mut matched = false;
+        for group in &mut groups {
+            if let Some(tail) = group.iter().find_map(|s| {
+                let (prefix, tail) = remaining.split_at_checked(s.len())?;
+                (prefix.eq_ignore_ascii_case(s) && (tail.is_empty() || tail.starts_with(' ')))
+                    .then(|| tail.trim_start())
+            }) {
+                remaining = tail;
+                *group = &[];
+                matched = true;
+                break;
             }
         }
+        if !matched {
+            return false;
+        }
     }
-    for d in decisions.values_mut() {
-        if matches!(&d.advice, Advice::Keep { name: Some(n), .. } if collisions.contains(&name_key(n)))
-        {
+    !normalized.is_empty()
+}
+
+fn suggested_name(
+    track: &Track,
+    stream: &Stream,
+    lang: &TrackLanguage,
+    display: &str,
+) -> Option<String> {
+    // Do not turn a title or a flag carrying a role (including Full) into a
+    // generic display label. Language fields can still be considered separately.
+    if protection(track, stream, lang) != Protection::None
+        || !lang.title_roles.is_empty()
+        || !lang.flag_roles.is_empty()
+    {
+        return None;
+    }
+    let target = if track.kind == TrackKind::Audio {
+        audio_name(display, stream)?
+    } else {
+        display.into()
+    };
+    let mut observed = None;
+    for value in titles(track, stream) {
+        let name = value.as_str()?;
+        if observed.is_some_and(|s| s != name) {
+            return None;
+        }
+        observed = Some(name);
+    }
+    let name = observed.unwrap_or_default();
+    (name != target && (name.is_empty() || technical_title(name, display, stream)))
+        .then_some(target)
+}
+
+fn suggestions(
+    track: &Track,
+    stream: &Stream,
+    lang: &TrackLanguage,
+    library: LibraryKind,
+) -> Option<MetadataSuggestions> {
+    let base = lang.language.as_deref()?;
+    if lang.state != EvidenceState::Consistent
+        || (lang.iso639.is_none() && lang.ietf.is_none())
+        || (track.kind == TrackKind::Subtitle && base == "ja" && library != LibraryKind::Anime)
+        || !region_supported(lang, base)
+    {
+        return None;
+    }
+    let (display, iso) = label(lang)?;
+    if !compatible_iso(lang, iso) {
+        return None;
+    }
+    // Only fill missing tags. Never shorten a regional tag, script, variant
+    // or extension, including a specific spelling observed only by ffprobe.
+    let language_ietf = if lang.ietf.is_some() {
+        None
+    } else if let Some(region) = &lang.region {
+        Some(format!("{base}-{region}")) // region_supported checked the exact tag
+    } else if lang
+        .probe_language
+        .as_deref()
+        .is_some_and(|tag| tag.contains('-'))
+    {
+        None
+    } else {
+        Some(base.to_owned())
+    };
+    let s = MetadataSuggestions {
+        name: suggested_name(track, stream, lang, display),
+        language: lang.iso639.is_none().then(|| iso.into()),
+        language_ietf,
+    };
+    (s != MetadataSuggestions::default()).then_some(s)
+}
+
+fn name_key(s: &str) -> String {
+    icu_normalizer::ComposingNormalizer::new_nfc()
+        .normalize(&s.trim().to_lowercase())
+        .into_owned()
+}
+
+fn legacy_name(d: &Decision) -> Option<&str> {
+    match &d.advice {
+        Advice::Keep { name, .. } => name.as_deref(),
+        _ => None,
+    }
+}
+
+fn proposed_name(d: &Decision) -> Option<&str> {
+    // Both representations use the same display target for a given UID.
+    legacy_name(d).or_else(|| d.suggestions.as_ref()?.name.as_deref())
+}
+
+fn avoid_collisions(
+    inv: &Inventory,
+    rows: &Rows<'_>,
+    decisions: &mut BTreeMap<TrackUid, Decision>,
+) {
+    // Include incumbents even on a reviewed track or auxiliary stream. No UID
+    // suffixes and no assumption that another proposal will free up a name.
+    let owners: BTreeMap<_, _> = rows
+        .iter()
+        .map(|(uid, (_, s, _))| (s.global_index, *uid))
+        .collect();
+    let mut existing = BTreeMap::new();
+    // None reserves a name held by multiple UIDs or an unattributed stream.
+    let mut reserve = |value: &Value, uid: Option<TrackUid>| {
+        if let Some(title) = value.as_str() {
+            existing
+                .entry(name_key(title))
+                .and_modify(|owner| {
+                    if *owner != uid {
+                        *owner = None;
+                    }
+                })
+                .or_insert(uid);
+        }
+    };
+    for t in &inv.tracks {
+        if let Some(name) = props(t).get("track_name") {
+            reserve(name, t.uid);
+        }
+    }
+    for s in &inv.streams {
+        for name in probe_tags(s, "title") {
+            reserve(name, owners.get(&s.global_index).copied());
+        }
+    }
+    // A Review suggestion can veto a name, never change the legacy action
+    // or qualify/disqualify an exclusion anchor. Count one target per UID.
+    let mut counts = BTreeMap::<_, (usize, usize)>::new();
+    for d in decisions.values() {
+        if let Some(n) = proposed_name(d) {
+            let (all, legacy) = counts.entry(name_key(n)).or_default();
+            *all += 1;
+            *legacy += usize::from(legacy_name(d).is_some());
+        }
+    }
+    for (uid, d) in decisions {
+        let Some(key) = proposed_name(d).map(name_key) else {
+            continue;
+        };
+        let occupied = existing.get(&key).is_some_and(|owner| *owner != Some(*uid));
+        let (all, legacy) = counts[&key];
+        if legacy_name(d).is_some() && (occupied || legacy > 1) {
             *d = review("name_collision");
+            continue;
+        }
+        let (track, stream, _) = rows[uid];
+        // Don't vacate a contested incumbent either: that would enable a new
+        // rename on the next pass. Chains of proposals are not reservations.
+        let contested_incumbent = titles(track, stream)
+            .filter_map(Value::as_str)
+            .any(|title| {
+                let incumbent = name_key(title);
+                counts
+                    .get(&incumbent)
+                    .is_some_and(|&(n, _)| n > usize::from(incumbent == key))
+            });
+        if occupied || all > 1 || contested_incumbent {
+            if let Advice::Keep { name, .. } = &mut d.advice {
+                *name = None;
+            }
+            if let Some(s) = &mut d.suggestions {
+                s.name = None;
+                if s.language.is_none() && s.language_ietf.is_none() {
+                    d.suggestions = None;
+                }
+            }
+            d.reasons.push("name_collision".into());
         }
     }
 }
@@ -414,12 +660,14 @@ pub fn advise(
             Ok(rows) => {
                 let mut ex = Exclusions::default();
                 let mut by_uid = rows
-                    .into_iter()
-                    .map(|(uid, (track, stream, lang))| {
-                        (uid, decide(uid, track, stream, lang, library, &mut ex))
+                    .iter()
+                    .map(|(&uid, &(track, stream, lang))| {
+                        let mut decision = decide(uid, track, stream, lang, library, &mut ex);
+                        decision.suggestions = suggestions(track, stream, lang, library);
+                        (uid, decision)
                     })
                     .collect();
-                avoid_collisions(inventory, &mut by_uid);
+                avoid_collisions(inventory, &rows, &mut by_uid);
                 ex.anchors
                     .retain(|uid| matches!(by_uid[uid].advice, Advice::Keep { .. }));
                 if let [anchor_uid] = ex.anchors.as_slice() {
@@ -431,6 +679,7 @@ pub fn advise(
                                     anchor_uid: *anchor_uid,
                                 },
                                 reasons: vec!["outside_language_policy".into()],
+                                suggestions: None,
                             },
                         );
                     }
@@ -863,6 +1112,32 @@ mod tests {
         assert_eq!(ds[&uid(2)].advice, Advice::Review);
     }
     #[test]
+    fn incumbent_comparison_uses_uid_and_canonical_equivalence() {
+        let mut inv = fixture();
+        add(&mut inv, 1, false, Some("eng"), Some("en"), Some("INGLÉS"));
+        let d = decision(&inv, 1);
+        assert_eq!(d.suggestions.unwrap().name.as_deref(), Some("Inglés"));
+        assert!(!d.reasons.iter().any(|r| r == "name_collision"));
+        for title in ["INGLE\u{301}S", "Ingle\u{301}s"] {
+            let mut inv = fixture();
+            add(
+                &mut inv,
+                1,
+                false,
+                Some("eng"),
+                Some("en"),
+                Some("English SRT"),
+            );
+            add(&mut inv, 2, false, Some("eng"), Some("en"), Some(title));
+            let before = inv.clone();
+            let d = decision(&inv, 1);
+            assert!(d.suggestions.is_none());
+            assert!(d.reasons.iter().any(|r| r == "name_collision"));
+            assert_eq!(inv, before);
+        }
+    }
+
+    #[test]
     fn unresolved_readings_dominate_even_with_an_anchor_and_complete_flags() {
         let mut inv = short_pair();
         add(&mut inv, 1, true, Some("eng"), Some("en"), None);
@@ -909,6 +1184,180 @@ mod tests {
             Advice::Review
         );
     }
+    fn decision(inv: &Inventory, id: u64) -> Decision {
+        decisions(inv, &report(inv), LibraryKind::Anime)
+            .remove(&uid(id))
+            .unwrap()
+    }
+
+    #[test]
+    fn review_can_report_corroborated_technical_spelling_and_an_independent_tag() {
+        for (title, raw, codec_id, expected) in [
+            ("English [AAC 5.1]", "aac", "A_AAC", "Inglés (AAC 5.1)"),
+            ("Dolby Digital 5.1", "ac3", "A_AC3", "Inglés (AC-3 5.1)"),
+            ("English | DD+ 5.1", "eac3", "A_EAC3", "Inglés (E-AC-3 5.1)"),
+            (
+                "5.1 - Dolby TrueHD",
+                "truehd",
+                "A_TRUEHD",
+                "Inglés (TrueHD 5.1)",
+            ),
+        ] {
+            let mut inv = fixture();
+            add(&mut inv, 1, true, None, Some("en-GB"), Some(title));
+            inv.streams[0].ffprobe.0["codec_name"] = json!(raw);
+            inv.tracks[0].mkvmerge.0["properties"]["codec_id"] = json!(codec_id);
+            let before = inv.clone();
+            let d = decision(&inv, 1);
+            assert_eq!(inv, before);
+            assert_eq!(d.advice, Advice::Review);
+            assert_eq!(d.reasons, ["existing_title"]);
+            let s = d.suggestions.unwrap();
+            assert_eq!(s.name.as_deref(), Some(expected), "{title}");
+            assert_eq!(s.language.as_deref(), Some("eng"));
+            assert_eq!(s.language_ietf, None); // do not shorten the existing en-GB
+            inv.tracks[0].mkvmerge.0["properties"]["track_name"] = json!(s.name);
+            inv.streams[0].ffprobe.0["tags"]["title"] = json!(s.name);
+            inv.tracks[0].mkvmerge.0["properties"]["language"] = json!(s.language);
+            inv.streams[0].ffprobe.0["tags"]["language"] = json!(s.language);
+            assert_eq!(decision(&inv, 1).suggestions, None);
+        }
+    }
+
+    #[test]
+    fn fields_remain_independent_for_unknown_titles_roles_or_incomplete_layout() {
+        for title in [
+            "AAC 7.1",
+            "DTS-HD MA 5.1",
+            "English AAC 5.1 Atmos",
+            "AAC 5.1 theatrical",
+            "AAC-LC",
+            "AAC 5.1 @ 640 kbps",
+            "AAC stereo",
+            "Commentary",
+            "Full",
+        ] {
+            let mut inv = fixture();
+            add(&mut inv, 1, true, Some("eng"), None, Some(title));
+            if title == "Commentary" {
+                inv.tracks[0].mkvmerge.0["properties"]["flag_commentary"] = json!(true);
+                inv.streams[0].ffprobe.0["disposition"]["comment"] = json!(1);
+            }
+            let s = decision(&inv, 1).suggestions.unwrap();
+            assert_eq!(s.name, None, "{title}");
+            assert_eq!(s.language_ietf.as_deref(), Some("en"));
+        }
+        let mut inv = fixture();
+        add(&mut inv, 1, true, Some("eng"), None, Some("AAC 5.1"));
+        inv.streams[0].ffprobe.0.remove("channel_layout");
+        let d = decision(&inv, 1);
+        assert_eq!(d.advice, Advice::Review);
+        assert_eq!(d.suggestions.unwrap().name, None);
+        inv.streams[0]
+            .ffprobe
+            .0
+            .insert("channel_layout".into(), json!("5.1"));
+        inv.streams[0].ffprobe.0["tags"]["title"] = json!("English");
+        assert_eq!(decision(&inv, 1).suggestions.unwrap().name, None);
+    }
+
+    #[test]
+    fn local_declarations_only_for_spanish_and_no_lost_region_script_or_variant() {
+        for (tag, display) in [
+            ("es-ES", "Español"),
+            ("es-419", "Español Latino"),
+            ("es-MX", "Español Latino"),
+        ] {
+            let mut inv = fixture();
+            add(&mut inv, 1, false, Some("spa"), None, Some("Spanish SRT"));
+            add(&mut inv, 2, false, Some("spa"), None, Some("Castellano"));
+            inv.streams[0].ffprobe.0["tags"]["language"] = json!(tag);
+            let d = decision(&inv, 1);
+            assert_eq!(d.advice, Advice::Review);
+            let s = d.suggestions.unwrap();
+            assert_eq!(s.name.as_deref(), Some(display));
+            assert_eq!(s.language_ietf.as_deref(), Some(tag));
+            assert_eq!(s.language, None);
+            assert_eq!(decision(&inv, 2).suggestions, None);
+            inv.tracks[0].mkvmerge.0["properties"]["track_name"] = json!(display);
+            inv.streams[0].ffprobe.0["tags"]["title"] = json!(display);
+            inv.tracks[0].mkvmerge.0["properties"]["language_ietf"] = json!(tag);
+            assert_eq!(decision(&inv, 1).suggestions, None);
+        }
+        for (tag, title) in [
+            ("en-GB", "British English"),
+            ("en-Latn", "English (UK edition)"),
+            ("en-US-x-dub", "English"),
+            ("en-GB", "German"),
+            ("en-GB", "Forced"),
+        ] {
+            let mut inv = fixture();
+            add(&mut inv, 1, false, Some("eng"), Some(tag), Some(title));
+            assert_eq!(decision(&inv, 1).suggestions, None, "{tag} {title}");
+        }
+        let mut inv = fixture();
+        add(&mut inv, 1, false, Some("eng"), None, Some("UK edition"));
+        inv.streams[0].ffprobe.0["tags"]["language"] = json!("en-Latn-GB");
+        assert_eq!(decision(&inv, 1).suggestions, None);
+    }
+
+    #[test]
+    fn a_corroborated_technical_subtitle_is_not_an_exclusion_anchor() {
+        let mut inv = fixture();
+        add(
+            &mut inv,
+            1,
+            false,
+            Some("jpn"),
+            Some("ja"),
+            Some("Japanese [SRT]"),
+        );
+        add(&mut inv, 2, false, Some("fra"), Some("fr"), None);
+        let ds = decisions(&inv, &report(&inv), LibraryKind::Anime);
+        assert_eq!(ds[&uid(1)].advice, Advice::Review);
+        assert_eq!(
+            ds[&uid(1)].suggestions.as_ref().unwrap().name.as_deref(),
+            Some("Japonés")
+        );
+        assert_eq!(ds[&uid(2)], review("no_unique_retained_subtitle"));
+    }
+
+    #[test]
+    fn colliding_review_names_do_not_change_actions_or_vacate_contested_names() {
+        let mut inv = fixture();
+        add(&mut inv, 1, true, Some("eng"), Some("en"), None);
+        add(
+            &mut inv,
+            2,
+            true,
+            Some("eng"),
+            Some("en-GB"),
+            Some("AAC 5.1"),
+        );
+        let ds = decisions(&inv, &report(&inv), LibraryKind::Movie);
+        assert!(matches!(
+            ds[&uid(1)].advice,
+            Advice::Keep { name: None, .. }
+        ));
+        assert_eq!(ds[&uid(2)].advice, Advice::Review);
+        assert!(ds.values().all(|d| d.suggestions.is_none() && d.reasons.iter().any(|r| r == "name_collision")));
+        let mut inv = fixture();
+        add(&mut inv, 1, true, Some("eng"), Some("en"), Some("Inglés"));
+        add(
+            &mut inv,
+            2,
+            false,
+            Some("eng"),
+            Some("en"),
+            Some("English SRT"),
+        );
+        let ds = decisions(&inv, &report(&inv), LibraryKind::Movie);
+        assert!(
+            ds.values()
+                .all(|d| d.advice == Advice::Review && d.suggestions.is_none())
+        );
+    }
+
     #[test]
     fn applying_only_keep_differences_in_memory_by_uid_reaches_a_fixed_point() {
         let mut inv = fixture();

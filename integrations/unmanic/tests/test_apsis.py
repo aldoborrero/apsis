@@ -1,6 +1,7 @@
 """Synthetic CPU-only contract, host-boundary and opt-in smoke tests."""
 
 import builtins
+import copy
 import json
 import logging
 import os
@@ -188,10 +189,244 @@ def test_uid_binding_and_blocked(tmp_path, monkeypatch, case):
         raw = raw.replace(b'"ok": true', b'"ok": false, "ok": true')
     monkeypatch.setattr(apsis, "_capture", lambda *_: (0, raw))
     if case == "blocked":
-        assert apsis.inspect_media("/bin/apsis", "tv", path) == ("rust_blocked", {})
+        status, counts = apsis.inspect_media("/bin/apsis", "tv", path)
+        assert status == "rust_blocked" and "rust_advice_tracks" not in counts
+        assert (
+            counts["rust_blocker_rows"]
+            == counts["rust_blocker_files"]
+            == {"invalid_identity": 1}
+        )
     else:
         with pytest.raises(apsis.Failure, match="invalid_media_v1"):
             apsis.inspect_media("/bin/apsis", "tv", path)
+
+
+def extended_wire(path):
+    payload = wire(path, "tv")
+    result = payload["result"]
+    inv = result["manifest"]["inventory"]
+    lang = result["languages"]["by_uid"]
+    rows = result["policy"]["result"]["by_uid"]
+    first = next(iter(rows))
+    for i, uid in enumerate((first, "2", "3", "4")):
+        kind = "audio" if i < 2 else "subtitle"
+        if i:
+            inv["tracks"].append(
+                dict(
+                    inv["tracks"][0],
+                    kind=kind,
+                    uid=uid,
+                    mkvmerge_id=i + 10,
+                    mapping={"status": "unique", "global_index": i, "type_index": i},
+                )
+            )
+            inv["streams"].append(
+                {"global_index": i, "kind": kind, "ffprobe": "private opaque evidence"}
+            )
+            rows[uid] = copy.deepcopy(rows[first])
+        lang[uid] = {
+            "language": "es",
+            "region": "MX",
+            "state": "consistent",
+            "reasons": [],
+            "title_roles": [],
+            "flag_roles": [],
+        }
+        rows[uid]["suggestions"] = {
+            "name": "private track title",
+            "language": "spa",
+            "language_ietf": "es-MX",
+        }
+    rows["3"] = {
+        "advice": {"action": "review"},
+        "reasons": ["protected_role", "name_collision"],
+        "suggestions": {"language": "spa"},
+    }
+    lang["3"]["title_roles"] = ["sdh"]
+    rows["4"] = {"advice": {"action": "review"}, "reasons": ["uncertain_language"]}
+    lang["4"].update(region=None, state="uncertain", reasons=["region_unconfirmed"])
+    empty = {
+        "audio": {"state": "not_observed", "uids": []},
+        "special_subtitles": [],
+        "unknown_role_subtitles": [],
+        "forced_subtitles": {"state": "indeterminate", "uids": []},
+        "full_subtitles": {"state": "indeterminate", "uids": []},
+    }
+    variants = {v: copy.deepcopy(empty) for v in ("es-MX", "es-419", "es-ES")}
+    variants["es-MX"].update(
+        audio={"state": "observed", "uids": [first, "2"]}, special_subtitles=["3"]
+    )
+    result["coverage"] = {
+        "source": inv["source"],
+        "result": {
+            "status": "advisory",
+            "by_declared_variant": variants,
+            "unresolved_audio": [],
+            "unresolved_subtitles": ["4"],
+            "review_groups": [
+                {
+                    "language": "es",
+                    "kind": "audio",
+                    "by_variant": {"es-MX": [first, "2"]},
+                }
+            ],
+        },
+    }
+    return payload
+
+
+def inspect_payload(monkeypatch, path, payload, rc=0):
+    monkeypatch.setattr(
+        apsis, "_capture", lambda *_: (rc, json.dumps(payload).encode() + b"\n")
+    )
+    return apsis.inspect_media("/bin/apsis", "tv", path)
+
+
+def test_extended_counts_by_file_track_and_kind(tmp_path, monkeypatch):
+    path = tmp_path / "private.mkv"
+    path.touch()
+    status, c = inspect_payload(monkeypatch, path, extended_wire(path))
+    assert status == "rust_advisory"
+    assert c["rust_advice_tracks"] == {"review": 2, "keep": 2}
+    assert c["rust_action_tracks"] == {
+        "audio:keep": 2,
+        "audio:rename": 2,
+        "audio:retag": 2,
+        "subtitle:review": 2,
+        "subtitle:retag": 1,
+    }
+    assert c["rust_action_files"] == dict.fromkeys(c["rust_action_tracks"], 1)
+    assert (
+        c["rust_reason_tracks"]["subtitle:name_collision"]
+        == c["rust_role_tracks"]["subtitle:title_roles:sdh"]
+        == 1
+    )
+    assert c["rust_review_groups"] == {"audio": 1} and c[
+        "rust_group_member_tracks"
+    ] == {"audio": 2}
+    assert (
+        c["rust_coverage_files"]["es-419:audio:not_observed"]
+        == c["rust_coverage_files"]["es-ES:full_subtitles:indeterminate"]
+        == 1
+    )
+    assert c["rust_coverage_tracks"] == {
+        "es_other_declared:audio": 2,
+        "es_other_declared:special_subtitles": 1,
+        "unresolved_subtitles": 1,
+    }
+    assert all(
+        s not in json.dumps(c) for s in ("private", "es-MX", "18446744073709551615")
+    )
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("policy.result.by_uid.2.suggestions.name", "contradicts keep"),
+        ("policy.result.by_uid.3.suggestions", {}),
+        ("policy.result.by_uid.3.suggestions", {"name": None}),
+        ("policy.result.by_uid.3.suggestions", {"name": "  "}),
+        ("policy.result.by_uid.3.suggestions", {"execute": True}),
+        ("policy.result.by_uid.4.suggestions", {"name": "private"}),
+        ("coverage.source", {}),
+        ("coverage.result.status", "blocked"),
+        (
+            "coverage.result.by_declared_variant.es-ES.full_subtitles.state",
+            "not_observed",
+        ),
+        ("coverage.result.by_declared_variant.es-MX.audio.state", "indeterminate"),
+        ("coverage.result.by_declared_variant.es-MX.audio.uids", ["2", "3"]),
+        ("coverage.result.unresolved_subtitles", ["3", "4"]),
+        ("coverage.result.unresolved_subtitles", []),
+        (
+            "coverage.result.review_groups",
+            [{"language": "es", "kind": "audio", "by_variant": {"es-MX": ["2"]}}],
+        ),
+        (
+            "coverage.result.review_groups",
+            [{"language": "es", "kind": "audio", "by_variant": {"es-ES": ["2", "2"]}}],
+        ),
+        (
+            "coverage.result.review_groups",
+            [{"language": "private title", "kind": "audio", "by_variant": {}}],
+        ),
+        ("probe_blocker", "unknown_stream_codec"),
+    ],
+)
+def test_invalid_additions_fail_closed(tmp_path, monkeypatch, field, value):
+    path = tmp_path / "private.mkv"
+    path.touch()
+    payload = extended_wire(path)
+    obj = payload["result"]
+    *parents, key = field.split(".")
+    for member in parents:
+        obj = obj[member]
+    obj[key] = value
+    with pytest.raises(apsis.Failure, match="^(invalid_media_v1|source_changed)$"):
+        inspect_payload(monkeypatch, path, payload)
+
+
+@pytest.mark.parametrize(
+    "field,role,reason",
+    [
+        ("full_subtitles", "full", "existing_title"),
+        ("forced_subtitles", "forced", "protected_role"),
+    ],
+)
+def test_plain_reported_subtitle_roles_remain_observable(
+    tmp_path, monkeypatch, field, role, reason
+):
+    path = tmp_path / "private.mkv"
+    path.touch()
+    payload = extended_wire(path)
+    r = payload["result"]
+    r["languages"]["by_uid"]["3"]["title_roles"] = [role]
+    r["policy"]["result"]["by_uid"]["3"]["reasons"] = [reason]
+    v = r["coverage"]["result"]["by_declared_variant"]["es-MX"]
+    v[field] = {"state": "observed", "uids": v["special_subtitles"]}
+    v["special_subtitles"] = []
+    status, c = inspect_payload(monkeypatch, path, payload)
+    assert status == "rust_advisory"
+    assert c["rust_coverage_tracks"][f"es_other_declared:{field}"] == 1
+    assert c["rust_action_tracks"]["subtitle:retag"] == 1
+
+
+def test_unknown_codec_counts_file_without_hiding_blockers(tmp_path, monkeypatch):
+    path = tmp_path / "private.mkv"
+    path.touch()
+    payload = wire(path, "tv")
+    result = payload["result"]
+    inv = result["manifest"]["inventory"]
+    inv["blockers"] = [
+        {"code": "missing_evidence", "uid": None, "field": "private"}
+    ] * 2
+    result["policy"]["result"] = {"status": "blocked", "blockers": inv["blockers"]}
+    result.update(
+        probe_blocker="unknown_stream_codec",
+        coverage={
+            "source": inv["source"],
+            "result": {"status": "blocked", "reason": "upstream_blocked"},
+        },
+    )
+    status, c = inspect_payload(monkeypatch, path, payload)
+    assert status == "rust_blocked" and c["rust_probe_blocker_files"] == {
+        "unknown_stream_codec": 1
+    }
+    assert c["rust_blocker_rows"] == {"missing_evidence": 2} and c[
+        "rust_blocker_files"
+    ] == {"missing_evidence": 1}
+    assert (
+        c["rust_coverage_files"] == {"upstream_blocked": 1}
+        and "rust_advice_tracks" not in c
+    )
+    for bad in ("mp3_header_missing", None, "private"):
+        result["probe_blocker"] = bad
+        with pytest.raises(apsis.Failure, match="invalid_media_v1"):
+            inspect_payload(monkeypatch, path, payload)
+    result["probe_blocker"] = "unknown_stream_codec"
+    result["languages"]["by_uid"].clear()
+    with pytest.raises(apsis.Failure, match="invalid_media_v1"):
+        inspect_payload(monkeypatch, path, payload)
 
 
 def executable(tmp, body):
@@ -212,10 +447,10 @@ def test_one_argv_no_environment_leak(tmp_path, monkeypatch):
         "assert not sys.stdin.buffer.read()\n"
         f"print({captured(None, 'tv', path)[1].decode()!r})\n",
     )
-    assert apsis.inspect_media(binary, "tv", path) == (
-        "rust_advisory",
-        {"rust_advice_tracks": {"keep": 1}},
-    )
+    status, counts = apsis.inspect_media(binary, "tv", path)
+    assert status == "rust_advisory" and counts["rust_advice_tracks"] == {"keep": 1}
+    assert counts["rust_action_tracks"] == {"audio:keep": 1, "audio:rename": 1}
+    assert "private" not in json.dumps(counts)
 
 
 @pytest.mark.parametrize(
@@ -525,10 +760,14 @@ def test_sweep_mixed_fingerprints_and_errors(tmp_path, monkeypatch, capsys):
     result = run(args, capsys)
     assert sorted(seen) == [(str(binary), "movie"), (str(binary), "tv")]
     assert result["last_known"]["Reference"]["classification"] == {"noop": 1}
-    assert result["last_known"]["Main"] == {
-        "classification": {"rust_advisory": 2},
-        "rust_advice_tracks": {"keep": 2},
-    }
+    main = result["last_known"]["Main"]
+    assert main["classification"] == {"rust_advisory": 2}
+    assert main["rust_advice_tracks"] == {"keep": 2}
+    assert (
+        main["rust_action_files"]
+        == main["rust_action_tracks"]
+        == {"audio:keep": 2, "audio:rename": 2}
+    )
     assert (
         "private" not in json.dumps(result)
         and b"private" not in (state / shadow.DB).read_bytes()
@@ -632,6 +871,158 @@ def test_only_clean_stable_media_type_is_cacheable(tmp_path, monkeypatch, capsys
         )
 
 
+def mp3_error(path):
+    payload = media_type_error()
+    payload["error"].update(
+        code="media_failed",
+        probe_blocker="mp3_header_missing",
+        source=wire(path, "tv")["result"]["policy"]["source"],
+    )
+    return payload
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "generic",
+        "wrong_error",
+        "unknown_reason",
+        "wrong_reason",
+        "missing_source",
+        "stale_source",
+        "mixed",
+        "wrong_rc",
+        "changed",
+        "misplaced",
+    ],
+)
+def test_only_confirmed_mp3_blocker_is_an_observation(tmp_path, monkeypatch, case):
+    path = tmp_path / "private.mkv"
+    path.touch()
+    payload = mp3_error(path)
+    error = payload["error"]
+    if case == "generic":
+        del error["source"], error["probe_blocker"]
+    elif case == "wrong_error":
+        error["code"] = "media_type"
+    elif case in ("unknown_reason", "wrong_reason"):
+        error["probe_blocker"] = (
+            "private" if case == "unknown_reason" else "unknown_stream_codec"
+        )
+    elif case == "missing_source":
+        del error["source"]["ctime_ns"]
+    elif case == "stale_source":
+        error["source"]["size"] = "100"
+    elif case == "mixed":
+        payload["result"] = {}
+    elif case == "misplaced":
+        payload["probe_blocker"] = error.pop("probe_blocker")
+
+    def capture(*_):
+        if case == "changed":
+            path.write_bytes(b"new")
+        return (0 if case == "wrong_rc" else 5), json.dumps(payload).encode() + b"\n"
+
+    monkeypatch.setattr(apsis, "_capture", capture)
+    failure = (
+        "cli_failed"
+        if case == "generic"
+        else "source_changed"
+        if case in ("missing_source", "stale_source", "changed")
+        else "invalid_media_v1"
+    )
+    with pytest.raises(apsis.Failure, match=f"^{failure}$"):
+        apsis.inspect_media("/bin/apsis", "tv", path)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "protected_rename",
+        "collision_rename",
+        "role_rename",
+        "sdh_full",
+        "sdh_forced",
+        "protected_full",
+        "special_group",
+    ],
+)
+def test_typed_contradictions_retry_until_clean(tmp_path, monkeypatch, capsys, case):
+    binary = tmp_path / "fake cli"
+    binary.touch()
+    cfg = config(tmp_path / "media", content="tv")
+    cfg.profiles["main"] = profile("tv", mode="shadow", apsis_cli=str(binary))
+    root, _, _, args = inputs(tmp_path, cfg)
+    path = root / "private.mkv"
+    path.touch()
+    clean = extended_wire(path)
+    bad = copy.deepcopy(clean)
+    r = bad["result"]
+    lang = r["languages"]["by_uid"]
+    rows = r["policy"]["result"]["by_uid"]
+    v = r["coverage"]["result"]["by_declared_variant"]["es-MX"]
+    if case.endswith("_rename"):
+        rows["3"]["suggestions"]["name"] = "private"
+        rows["3"]["reasons"] = {
+            "role_rename": ["existing_title"],
+            "protected_rename": ["protected_role"],
+            "collision_rename": ["name_collision"],
+        }[case]
+        if case != "role_rename":
+            lang["3"]["title_roles"] = []
+    elif case == "special_group":
+        rows["2"] = {"advice": {"action": "review"}, "reasons": ["existing_title"]}
+    else:
+        field = "forced_subtitles" if case == "sdh_forced" else "full_subtitles"
+        v[field] = {"state": "observed", "uids": v["special_subtitles"]}
+        v["special_subtitles"] = []
+        if case == "protected_full":
+            lang["3"]["title_roles"] = ["full"]
+    monkeypatch.setattr(apsis, "_capture", lambda *_: (0, json.dumps(bad).encode()))
+    for _ in range(2):
+        result = run(args, capsys, 1)
+        assert result["progress"]["errors"] == result["progress"]["attempted"] == 1
+        main = result["last_known"]["Main"]
+        assert (
+            main["classification"] == {"error": 1} and "rust_action_tracks" not in main
+        )
+    monkeypatch.setattr(apsis, "_capture", lambda *_: (0, json.dumps(clean).encode()))
+    main = run(args, capsys)["last_known"]["Main"]
+    assert main["classification"] == {"rust_advisory": 1}
+    assert main["rust_action_tracks"]["subtitle:retag"] == 1
+    assert main["rust_coverage_tracks"]["es_other_declared:special_subtitles"] == 1
+    assert "subtitle:rename" not in main["rust_action_tracks"]
+    assert run(args, capsys)["progress"]["skipped"] == 1
+
+
+def test_shadow_mp3_blocker_reuses_normal_invalidation(tmp_path, monkeypatch, capsys):
+    binary = tmp_path / "fake cli"
+    binary.touch()
+    cfg = config(tmp_path / "media")
+    cfg.profiles["main"] = profile(mode="shadow", apsis_cli=str(binary))
+    root, state, _, args = inputs(tmp_path, cfg)
+    path = root / "private.mkv"
+    path.touch()
+    monkeypatch.setattr(
+        apsis,
+        "_capture",
+        lambda _, __, path: (5, json.dumps(mp3_error(path)).encode() + b"\n"),
+    )
+    for change in (None, "source", "binary", "refresh"):
+        if change in ("source", "binary"):
+            (path if change == "source" else binary).write_bytes(b"new")
+        report = run(args + (["--refresh"] if change == "refresh" else []), capsys)
+        assert (
+            report["progress"]["attempted"] == 1 and report["progress"]["errors"] == 0
+        )
+        assert report["last_known"]["Main"] == {
+            "classification": {"rust_blocked": 1},
+            "rust_probe_blocker_files": {"mp3_header_missing": 1},
+        }
+        assert run(args, capsys)["progress"]["skipped"] == 1
+    assert b"private" not in (state / shadow.DB).read_bytes()
+
+
 @pytest.fixture
 def synthetic(tmp_path):
     binary = os.environ.get("APSIS_TEST_CLI")
@@ -661,6 +1052,42 @@ def synthetic(tmp_path):
         check=True,
     )
     return path, binary
+
+
+def test_packaged_cli_preserves_collisions_roles_and_uncertainty(synthetic, tmp_path):
+    src, binary = synthetic
+    sub = tmp_path / "private.srt"
+    sub.write_text("1\n00:00:00,000 --> 00:00:00,100\nX\n")
+    mkv = tmp_path / "private-regions.mkv"
+    argv = ["mkvmerge", "-q", "-o", mkv, src]
+    for tag, title, forced in [
+        ("es-MX", "SRT", "0"),
+        ("es-MX", "Spanish", "0"),
+        ("es", "Full", "0"),
+        ("es-ES", "Forced", "1"),
+    ]:
+        argv.extend(
+            [
+                "--language",
+                f"0:{tag}",
+                "--track-name",
+                f"0:{title}",
+                "--forced-display-flag",
+                f"0:{forced}",
+                sub,
+            ]
+        )
+    subprocess.run(argv, check=True, timeout=15)
+    before = mkv.read_bytes()
+    status, c = apsis.inspect_media(binary, "tv", mkv)
+    assert status == "rust_advisory"
+    assert c["rust_reason_tracks"]["subtitle:name_collision"] == 2
+    assert "subtitle:rename" not in c["rust_action_tracks"]
+    assert c["rust_role_tracks"]["subtitle:flag_roles:forced"] == 1
+    assert c["rust_coverage_tracks"]["es-ES:forced_subtitles"] == 1
+    assert c["rust_coverage_tracks"]["unresolved_subtitles"] == 1
+    assert c["rust_coverage_files"]["es-419:full_subtitles:indeterminate"] == 1
+    assert "private" not in json.dumps(c) and mkv.read_bytes() == before
 
 
 def test_packaged_webm_limit_advances(synthetic, tmp_path, capsys):
@@ -733,7 +1160,10 @@ def test_real_packaged_cli_synthetic(
     media = root / src.name
     shutil.copyfile(src, media)
     summary = run(args, capsys)
-    assert summary["last_known"]["Main"]["classification"] == {"rust_advisory": 1}
+    main = summary["last_known"]["Main"]
+    assert main["classification"] == {"rust_advisory": 1}
+    assert main["rust_coverage_files"]["es-ES:audio:not_observed"] == 1
+    assert main["rust_action_tracks"]["audio:rename"] == 1
     assert run(args, capsys)["progress"]["skipped"] == 1
     assert (
         "private" not in json.dumps(summary)
