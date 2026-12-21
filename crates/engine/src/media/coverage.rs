@@ -55,7 +55,11 @@ pub struct VariantCoverage {
 }
 
 impl VariantCoverage {
-    fn finish(&mut self, unresolved_audio: &[TrackUid], unresolved_subtitles: &[TrackUid]) {
+    pub(crate) fn finish(
+        &mut self,
+        unresolved_audio: &[TrackUid],
+        unresolved_subtitles: &[TrackUid],
+    ) {
         self.audio.finish(!unresolved_audio.is_empty());
         let uncertain_role = !unresolved_subtitles.is_empty()
             || !self.unknown_role_subtitles.is_empty()

@@ -1,7 +1,7 @@
 //! Linux-only local Matroska observation. Neither tool reopens the input name.
 use std::fs::{File, Metadata, OpenOptions};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use apsis_engine::media::{
     coverage, inventory, languages,
@@ -171,12 +171,17 @@ fn unknown_stream_codec(inventory: &Inventory) -> bool {
     })
 }
 
-pub(super) async fn inspect(path: &Path, library: LibraryKind) -> Result<Value, Error> {
+/// Open once and observe the same local inode on both channels. The consumer
+/// runs only after the final identity check and the diagnostic gate.
+pub(super) async fn observe<T>(
+    path: &Path,
+    consume: impl FnOnce(Capture<'_>, Capture<'_>) -> Result<T, Error>,
+) -> Result<(PathBuf, T), Error> {
     if !input::local(path) {
         return Err(Error::Input);
     }
     let resolved = path.canonicalize().map_err(|_| Error::Input)?;
-    let name = resolved.to_str().ok_or(Error::Input)?;
+    resolved.to_str().ok_or(Error::Input)?;
     if !resolved.metadata().is_ok_and(|m| m.is_file()) {
         return Err(Error::Input);
     }
@@ -190,19 +195,40 @@ pub(super) async fn inspect(path: &Path, library: LibraryKind) -> Result<Value, 
         return Err(Error::Input);
     }
     let source = identity(&metadata);
-    let inventory = inspect_pinned(&file, &source, || {
-        validate(&source, &file, [path, &resolved])
-    })
+    let result = observe_pinned(
+        &file,
+        &source,
+        || validate(&source, &file, [path, &resolved]),
+        consume,
+    )
     .await?;
-    Ok(report(inventory, library, name))
+    Ok((resolved, result))
 }
 
-/// Shared read-only seam. Caller supplies the descriptor and rechecks its binding.
+pub(super) async fn inspect(path: &Path, library: LibraryKind) -> Result<Value, Error> {
+    let (resolved, inventory) = observe(path, build_inventory).await?;
+    Ok(report(
+        inventory,
+        library,
+        resolved.to_str().ok_or(Error::Input)?,
+    ))
+}
+
+#[cfg(test)]
 async fn inspect_pinned(
     file: &File,
     source: &SourceIdentity,
     check: impl Fn() -> Result<(), Error>,
 ) -> Result<Inventory, Error> {
+    observe_pinned(file, source, check, build_inventory).await
+}
+
+async fn observe_pinned<T>(
+    file: &File,
+    source: &SourceIdentity,
+    check: impl Fn() -> Result<(), Error>,
+    consume: impl FnOnce(Capture<'_>, Capture<'_>) -> Result<T, Error>,
+) -> Result<T, Error> {
     check()?;
     matroska(file).ok_or(Error::MediaType)?;
     let (mkv, _) = capture("mkvmerge", &["--output-charset", "UTF-8", "-J"], file, 0).await?;
@@ -233,30 +259,21 @@ async fn inspect_pinned(
     if !stderr.is_empty() && !mp3 {
         return Err(Error::MediaFailed);
     }
-    let inventory = inventory::build_inventory(
-        Capture { source, json: mkv },
-        Capture {
-            source,
-            json: std::str::from_utf8(&ff).map_err(|_| {
-                if mp3 {
-                    Error::MediaFailed
-                } else {
-                    Error::MediaMetadata
-                }
-            })?,
-        },
-    )
-    .map_err(|e| match e {
-        InventoryError::SourceMismatch => Error::SourceChanged,
-        // stderr was already a transport failure in v1. A failure to corroborate
-        // that diagnostic must never turn it into a metadata error or a blocker.
-        _ if mp3 => Error::MediaFailed,
-        InventoryError::OutOfScope => Error::MediaType,
-        _ => Error::MediaMetadata,
-    })?;
+    let mkv = Capture { source, json: mkv };
+    let ff = Capture {
+        source,
+        json: std::str::from_utf8(&ff).map_err(|_| {
+            if mp3 {
+                Error::MediaFailed
+            } else {
+                Error::MediaMetadata
+            }
+        })?,
+    };
     if mp3 {
         // Do not turn malformed/mixed evidence into a cacheable terminal
         // outcome. A failed probe never produces an advisory or partial result.
+        let inventory = build_inventory(mkv, ff).map_err(|_| Error::MediaFailed)?;
         let has_mp3 = inventory.streams.iter().any(|s| {
             s.kind == TrackKind::Audio
                 && s.ffprobe.0.get("codec_name").and_then(Value::as_str) == Some("mp3")
@@ -267,7 +284,15 @@ async fn inspect_pinned(
             Error::MediaFailed
         });
     }
-    Ok(inventory)
+    consume(mkv, ff)
+}
+
+fn build_inventory(mkv: Capture<'_>, ff: Capture<'_>) -> Result<Inventory, Error> {
+    inventory::build_inventory(mkv, ff).map_err(|e| match e {
+        InventoryError::SourceMismatch => Error::SourceChanged,
+        InventoryError::OutOfScope => Error::MediaType,
+        _ => Error::MediaMetadata,
+    })
 }
 
 fn report(inventory: Inventory, library: LibraryKind, name: &str) -> Value {

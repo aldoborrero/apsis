@@ -1,10 +1,11 @@
 //! Read-only Matroska metadata contracts, independent of the legacy planner.
 
-mod bindings;
+pub(crate) mod bindings;
 pub mod coverage;
 pub mod execution;
 pub mod inventory;
 mod iso;
+pub(crate) use iso::canonical_base;
 pub mod languages;
 pub mod model;
 pub mod policy;

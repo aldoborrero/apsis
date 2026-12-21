@@ -48,8 +48,10 @@ pub mod ffmpeg;
 pub mod media;
 pub mod overrides;
 pub mod plan;
+pub mod policy;
 pub mod probe;
 pub mod subtitles;
+mod track_title;
 
 pub use audio::{AudioAction, AudioActionKind, build_audio_plan};
 pub use command::{Backend, BuildOptions, CpuBackend, VaapiBackend, build_command};

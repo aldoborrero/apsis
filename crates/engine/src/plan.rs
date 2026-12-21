@@ -16,6 +16,7 @@ use crate::audio::{AudioAction, AudioActionKind, build_audio_plan};
 use crate::config::{Bitrate, HdrPolicy, Profile, VideoCodec};
 use crate::probe::{Probe, StreamInfo};
 use crate::subtitles::filter_subtitles;
+use crate::track_title::track_title;
 
 /// Why a change is required (closed set, mirrors the Python `ReasonCode` literal).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,44 +178,6 @@ pub struct PlanOptions {
 }
 
 // --- Planning logic (port of `_engine/plan.py`) ---
-
-fn language_name(code: &str) -> String {
-    match code {
-        "eng" => "English",
-        "spa" => "Spanish",
-        "jpn" => "Japanese",
-        "fre" => "French",
-        "ger" => "German",
-        "ita" => "Italian",
-        "por" => "Portuguese",
-        "chi" => "Chinese",
-        "kor" => "Korean",
-        "ara" => "Arabic",
-        "rus" => "Russian",
-        "dut" => "Dutch",
-        other => return other.to_uppercase(),
-    }
-    .to_string()
-}
-
-fn channel_name(channels: u32) -> String {
-    match channels {
-        1 => "Mono".to_string(),
-        2 => "Stereo".to_string(),
-        6 => "5.1".to_string(),
-        8 => "7.1".to_string(),
-        n => format!("{n}ch"),
-    }
-}
-
-fn track_title(language: &str, codec: &str, channels: u32) -> String {
-    format!(
-        "{} / {} / {}",
-        language_name(language),
-        codec.to_uppercase(),
-        channel_name(channels)
-    )
-}
 
 /// Final path component (after the last `/`) — Python `PurePath.name`.
 fn file_name(path: &str) -> &str {

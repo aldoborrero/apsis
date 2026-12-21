@@ -2,6 +2,7 @@
 mod input;
 #[cfg(target_os = "linux")]
 mod media;
+mod policy;
 mod probe;
 
 use std::ffi::OsString;
@@ -15,6 +16,10 @@ use serde_json::{Value, json};
 
 enum Error {
     Usage,
+    PolicyUsage,
+    PolicyRead,
+    PolicyConfig(apsis_engine::policy::ConfigError),
+    UnknownLibrary,
     Input,
     Profile,
     ProbeUnavailable,
@@ -42,6 +47,14 @@ impl Error {
                 "usage",
                 "Expected inspect [--] FILE or plan --config TOML --profile NAME [--] FILE.",
             ),
+            Self::PolicyUsage => (
+                2,
+                "usage",
+                "Expected policy validate --config FILE or policy explain --config FILE --library ID [--] MEDIA.",
+            ),
+            Self::PolicyRead => (4, "policy_read", "Cannot read a local regular policy file."),
+            Self::PolicyConfig(_) => (4, "policy_invalid", "Invalid policy document."),
+            Self::UnknownLibrary => (4, "unknown_library", "Unknown logical library."),
             Self::Input => (
                 3,
                 "input",
@@ -172,29 +185,58 @@ async fn main() -> ExitCode {
     let command = subcommand
         .as_deref()
         .and_then(std::ffi::OsStr::to_str)
-        .filter(|s| matches!(*s, "inspect" | "plan"));
-    let (code, response) = match run(command, args).await {
-        Ok(result) => (
-            0,
-            json!({"schema_version":1, "command":command, "ok":true, "result":result}),
-        ),
+        .filter(|s| matches!(*s, "inspect" | "plan" | "policy"));
+    let outcome = if command == Some("policy") {
+        policy::run(args).await
+    } else {
+        run(command, args)
+            .await
+            .map(|result| success(command, &result))
+    };
+    match outcome {
+        Ok(exit) => exit,
         Err(err) => {
             let (exit, code, message) = err.public();
             let error = match err {
+                Error::PolicyConfig(e) => {
+                    json!({"code":code, "message":message, "diagnostic":policy::diagnostic(&e)})
+                }
                 #[cfg(target_os = "linux")]
-                Error::Mp3HeaderMissing(source) => {
+                Error::Mp3HeaderMissing(source) if command == Some("inspect") => {
                     json!({"code":code, "message":message, "probe_blocker":"mp3_header_missing", "source":source})
                 }
                 _ => json!({"code":code, "message":message}),
             };
-            (
+            output(
                 exit,
-                json!({"schema_version":1, "command":command, "ok":false, "error":error}),
+                &json!({"schema_version":1, "command":command, "ok":false, "error":error}),
             )
         }
-    };
+    }
+}
+
+fn success<T: serde::Serialize>(command: Option<&str>, result: &T) -> ExitCode {
+    #[derive(serde::Serialize)]
+    struct Envelope<'a, T> {
+        schema_version: u8,
+        command: Option<&'a str>,
+        ok: bool,
+        result: &'a T,
+    }
+    output(
+        0,
+        &Envelope {
+            schema_version: 1,
+            command,
+            ok: true,
+            result,
+        },
+    )
+}
+
+fn output(code: u8, response: &impl serde::Serialize) -> ExitCode {
     let mut out = io::stdout().lock();
-    if serde_json::to_writer(&mut out, &response).is_err() || out.write_all(b"\n").is_err() {
+    if serde_json::to_writer(&mut out, response).is_err() || out.write_all(b"\n").is_err() {
         return ExitCode::FAILURE;
     }
     ExitCode::from(code)

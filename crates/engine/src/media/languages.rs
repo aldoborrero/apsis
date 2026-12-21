@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 
 use super::model::{
     EvidenceState, Inventory, LanguageReport, Mapping, Role, Stream, Track, TrackKind,
-    TrackLanguage,
+    TrackLanguage, TrackUid,
 };
 use super::{
     bindings::Bindings,
@@ -22,22 +22,36 @@ use super::model::{Blocker, BlockerCode};
 /// candidate stream. Even a blocked inventory can describe its MKV rows.
 #[must_use]
 pub fn analyze_languages(inventory: &Inventory) -> LanguageReport {
+    let mut blockers = inventory.blockers.clone();
+    let view = Bindings::new(inventory, &mut blockers);
+    analyze_bound_languages(inventory, &view, blockers).0
+}
+
+// Keep the role-specific contradiction input private to the binder. The public
+// report already carries the generic negated-role caution.
+pub(crate) fn analyze_bound_languages(
+    inventory: &Inventory,
+    view: &Bindings<'_>,
+    blockers: Vec<super::model::Blocker>,
+) -> (LanguageReport, BTreeSet<TrackUid>) {
     let mut report = LanguageReport {
         source: inventory.source.clone(),
         by_uid: BTreeMap::new(),
-        blockers: inventory.blockers.clone(),
+        blockers,
     };
-    let view = Bindings::new(inventory, &mut report.blockers);
+    let mut negative_uids = BTreeSet::new();
     for (uid, row) in &view.tracks {
         let Some(row) = row else { continue };
         let t = &inventory.tracks[*row];
         if matches!(t.kind, TrackKind::Audio | TrackKind::Subtitle) {
-            report
-                .by_uid
-                .insert(*uid, analyze_track(t, view.streams.get(uid).copied()));
+            let (language, negates_original) = analyze_track(t, view.streams.get(uid).copied());
+            report.by_uid.insert(*uid, language);
+            if negates_original {
+                negative_uids.insert(*uid);
+            }
         }
     }
-    report
+    (report, negative_uids)
 }
 
 #[derive(Default)]
@@ -122,6 +136,7 @@ struct TitleHints {
     bases: BTreeSet<&'static str>,
     regions: BTreeSet<String>,
     roles: BTreeSet<Role>,
+    negates_original: bool,
 }
 
 impl TitleHints {
@@ -169,6 +184,7 @@ impl TitleHints {
                 _ => continue,
             };
             if i > 0 && matches!(words[i - 1], "not" | "non" | "no" | "sin") {
+                self.negates_original |= role == Role::Original;
                 findings.review("negated_role_title");
             } else {
                 self.roles.insert(role);
@@ -307,7 +323,7 @@ fn language_reading(
 
 // Each pair describes one semantic bit. Two independent descriptive bits
 // may contribute the same role; false on one does not cancel the other.
-const ROLE_FLAGS: &[(Role, &str, &str)] = &[
+pub(crate) const ROLE_FLAGS: &[(Role, &str, &str)] = &[
     (Role::Forced, "forced_track", "forced"),
     (Role::Sdh, "flag_hearing_impaired", "hearing_impaired"),
     (Role::ClosedCaptions, "", "captions"),
@@ -370,7 +386,7 @@ fn flag_roles(
     roles
 }
 
-fn analyze_track(track: &Track, paired: Option<&Stream>) -> TrackLanguage {
+fn analyze_track(track: &Track, paired: Option<&Stream>) -> (TrackLanguage, bool) {
     let mut f = Findings::default();
     if paired.is_none() {
         if track.mapping == Mapping::Conflict {
@@ -404,7 +420,7 @@ fn analyze_track(track: &Track, paired: Option<&Stream>) -> TrackLanguage {
     }
     let (language, region) = language_reading(&d, &t, &mut f);
     let flags = flag_roles(props, disposition, &t.roles, &mut f);
-    TrackLanguage {
+    let language = TrackLanguage {
         iso639: iso639.map(str::to_owned),
         ietf: ietf.map(str::to_owned),
         probe_language: probe_language.map(str::to_owned),
@@ -415,7 +431,8 @@ fn analyze_track(track: &Track, paired: Option<&Stream>) -> TrackLanguage {
         flag_roles: flags.into_iter().collect(),
         state: f.state(),
         reasons: f.reasons.into_iter().map(str::to_owned).collect(),
-    }
+    };
+    (language, t.negates_original)
 }
 
 #[cfg(test)]

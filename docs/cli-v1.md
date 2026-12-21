@@ -2,6 +2,8 @@
 
 `inspect` describe **lo que ve el motor** en un archivo. `plan` contesta **qué decidiría el planificador legacy** para ese archivo y un perfil explícito. Ambos son de solo lectura. Ni un resultado `noop` ni una acción `copy` certifican que sea seguro transformar el archivo. Esta especificación define la interfaz a implementar; no describe un escritor ni el protocolo distribuido.
 
+Para consultar el documento de políticas nuevo, véase [`apsis policy validate` y `apsis policy explain`](unmanic-policy.md#interfaz-cli-de-consulta). Son comandos independientes; `plan` no consume ese documento.
+
 ## Invocación
 
 ```text
@@ -30,7 +32,7 @@ when = "video != null && video.height >= 2160"
 set = { "video.codec" = "av1" }
 ```
 
-La variante explícita de `inspect` sigue el [contrato Media v1](media-v1.md#integración-cli): misma envoltura JSON, otro `result`. Es la única que utiliza mkvmerge y exige Matroska (no WebM); nunca se activa por sufijo, configuración o perfil. Por defecto ni `inspect` ni `plan` buscan mkvmerge.
+La variante explícita de `inspect` sigue el [contrato Media v1](media-v1.md#integración-cli): misma envoltura JSON, otro `result`. De estas variantes de `inspect` y `plan`, es la única que utiliza mkvmerge y exige Matroska (no WebM); nunca se activa por sufijo, configuración o perfil. Por defecto ni `inspect` ni `plan` buscan mkvmerge.
 
 ## Qué se calcula y con qué límites por defecto
 

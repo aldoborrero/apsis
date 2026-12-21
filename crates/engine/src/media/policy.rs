@@ -90,20 +90,23 @@ fn review(reason: &str) -> Decision {
     }
 }
 
-fn props(track: &Track) -> &Value {
+pub(crate) fn props(track: &Track) -> &Value {
     track.mkvmerge.0.get("properties").unwrap_or(&Value::Null)
 }
 
 // A null or malformed reported name isn't an empty slot. Look at *both* tools;
 // don't overwrite unstructured titles (editions, fansubs, accessibility notes).
-fn titles<'a>(track: &'a Track, stream: &'a Stream) -> impl Iterator<Item = &'a Value> {
+pub(crate) fn titles<'a>(track: &'a Track, stream: &'a Stream) -> impl Iterator<Item = &'a Value> {
     props(track)
         .get("track_name")
         .into_iter()
         .chain(probe_tags(stream, "title"))
 }
 
-fn probe_tags<'a>(stream: &'a Stream, key: &'static str) -> impl Iterator<Item = &'a Value> {
+pub(crate) fn probe_tags<'a>(
+    stream: &'a Stream,
+    key: &'static str,
+) -> impl Iterator<Item = &'a Value> {
     stream
         .ffprobe
         .0
@@ -180,17 +183,26 @@ fn audio_format(stream: &Stream) -> Option<AudioFormat> {
         _ => return None,
     };
     // Match a reported layout AND count. Never derive LFE, profiles or objects.
-    let layout: &[_] = match (
-        ff.get("channel_layout")?.as_str()?,
-        ff.get("channels")?.as_u64()?,
-    ) {
-        ("mono", 1) => &["1.0", "mono"],
-        ("stereo", 2) => &["2.0", "stereo"],
-        ("5.1" | "5.1(side)", 6) => &["5.1"],
-        ("7.1", 8) => &["7.1"],
-        _ => return None,
-    };
-    Some(AudioFormat { codec, layout })
+    Some(AudioFormat {
+        codec,
+        layout: layout_aliases(stream)?,
+    })
+}
+
+pub(crate) fn layout_aliases(stream: &Stream) -> Option<&'static [&'static str]> {
+    let ff = &stream.ffprobe.0;
+    Some(
+        match (
+            ff.get("channel_layout")?.as_str()?,
+            ff.get("channels")?.as_u64()?,
+        ) {
+            ("mono", 1) => &["1.0", "mono"],
+            ("stereo", 2) => &["2.0", "stereo"],
+            ("5.1" | "5.1(side)", 6) => &["5.1"],
+            ("7.1", 8) => &["7.1"],
+            _ => return None,
+        },
+    )
 }
 
 fn audio_name(label: &str, stream: &Stream) -> Option<String> {
@@ -198,9 +210,51 @@ fn audio_name(label: &str, stream: &Stream) -> Option<String> {
     Some(format!("{label} ({} {})", f.codec[0], f.layout[0]))
 }
 
+/// The advisor vetoes active protections. For *writing*, also require that
+/// positive observations rather than merely the absence of a conflict.
+pub(crate) fn observed_audio(track: &Track, stream: &Stream) -> bool {
+    let Some(p) = track.mkvmerge.0.get("properties") else {
+        return false;
+    };
+    let Some(d) = stream.ffprobe.0.get("disposition") else {
+        return false;
+    };
+    track.kind == TrackKind::Audio
+        && p["enabled_track"].as_bool() == Some(true)
+        && p["default_track"]
+            .as_bool()
+            .is_some_and(|v| d["default"].as_u64() == Some(u64::from(v)))
+        // MKV FlagOriginal is tri-state: explicit false can signal a dub. Require
+        // no such declaration AND neutral `original` and `dub` observations below.
+        && p.get("flag_original").is_none()
+        && [
+            "forced_track",
+            "flag_commentary",
+            "flag_hearing_impaired",
+            "flag_visual_impaired",
+            "flag_text_descriptions",
+        ]
+        .iter()
+        .all(|k| p[*k].as_bool() == Some(false))
+        && [
+            "forced",
+            "original",
+            "comment",
+            "hearing_impaired",
+            "visual_impaired",
+            "descriptions",
+            "dub",
+            "karaoke",
+            "lyrics",
+            "captions",
+        ]
+        .iter()
+        .all(|k| d[*k].as_u64() == Some(0))
+}
+
 // After the role/metadata veto, require *positive* evidence for an ordinary,
 // enabled text subtitle. A missing protective MKV flag is NOT false.
-fn ordinary(track: &Track, stream: &Stream, allow_default: bool) -> bool {
+pub(crate) fn ordinary(track: &Track, stream: &Stream, allow_default: bool) -> bool {
     let p = props(track);
     let ff = &stream.ffprobe.0;
     let Some(default) = p["default_track"].as_bool() else {
@@ -229,7 +283,7 @@ fn ordinary(track: &Track, stream: &Stream, allow_default: bool) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Protection {
+pub(crate) enum Protection {
     None,
     ForcedOnly,
     Special,
@@ -237,7 +291,7 @@ pub(super) enum Protection {
 
 /// Shared by advice and coverage. A forced bit does not cancel other protections;
 /// unknown/invalid active metadata is never evidence for an ordinary subtitle.
-pub(super) fn protection(track: &Track, stream: &Stream, lang: &TrackLanguage) -> Protection {
+pub(crate) fn protection(track: &Track, stream: &Stream, lang: &TrackLanguage) -> Protection {
     let roles = || lang.title_roles.iter().chain(&lang.flag_roles);
     let p = props(track);
     let d = stream.ffprobe.0.get("disposition");
@@ -429,6 +483,13 @@ fn technical_title(title: &str, display: &str, stream: &Stream) -> bool {
         ],
         _ => return false,
     };
+    technical_components(title, language, stream)
+}
+
+pub(crate) fn technical_components(title: &str, language: &[&str], stream: &Stream) -> bool {
+    if title.len() > 128 {
+        return false;
+    }
     let (codec, layout): (&[&str], &[&str]) = if let Some(f) = audio_format(stream) {
         (f.codec, f.layout)
     } else {
@@ -558,7 +619,7 @@ fn suggestions(
     (s != MetadataSuggestions::default()).then_some(s)
 }
 
-fn name_key(s: &str) -> String {
+pub(crate) fn name_key(s: &str) -> String {
     icu_normalizer::ComposingNormalizer::new_nfc()
         .normalize(&s.trim().to_lowercase())
         .into_owned()

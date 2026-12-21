@@ -7,11 +7,8 @@ use super::{
     bindings::Bindings,
     coverage::{CoverageResult, analyze_coverage},
     languages::analyze_languages,
-    model::{
-        Advice, Inventory, LibraryKind, PolicyResult, SourceIdentity, Stream, Track, TrackKind,
-        TrackUid,
-    },
-    policy::advise,
+    model::{Advice, Inventory, LibraryKind, PolicyResult, SourceIdentity, TrackUid},
+    policy::{advise, observed_audio},
 };
 
 /// Per-descriptor ceiling for this in-memory, synthetic trial only.
@@ -39,48 +36,6 @@ pub enum TrialVeto {
     SourceChanged,
     Blocked,
     NotAuthorized,
-}
-
-/// The advisor vetoes active protections. For *writing*, also require that
-/// positive observations rather than merely the absence of a conflict.
-fn observed_audio(track: &Track, stream: &Stream) -> bool {
-    let Some(p) = track.mkvmerge.0.get("properties") else {
-        return false;
-    };
-    let Some(d) = stream.ffprobe.0.get("disposition") else {
-        return false;
-    };
-    track.kind == TrackKind::Audio
-        && p["enabled_track"].as_bool() == Some(true)
-        && p["default_track"]
-            .as_bool()
-            .is_some_and(|v| d["default"].as_u64() == Some(u64::from(v)))
-        // MKV FlagOriginal is tri-state: explicit false can signal a dub. Require
-        // no such declaration AND neutral `original` and `dub` observations below.
-        && p.get("flag_original").is_none()
-        && [
-            "forced_track",
-            "flag_commentary",
-            "flag_hearing_impaired",
-            "flag_visual_impaired",
-            "flag_text_descriptions",
-        ]
-        .iter()
-        .all(|k| p[*k].as_bool() == Some(false))
-        && [
-            "forced",
-            "original",
-            "comment",
-            "hearing_impaired",
-            "visual_impaired",
-            "descriptions",
-            "dub",
-            "karaoke",
-            "lyrics",
-            "captions",
-        ]
-        .iter()
-        .all(|k| d[*k].as_u64() == Some(0))
 }
 
 impl DisposableCopyTrial {

@@ -26,17 +26,17 @@ fn index<K: Ord>(keys: impl Iterator<Item = Option<K>>) -> BTreeMap<K, Option<us
     result
 }
 
-pub(super) struct Bindings<'a> {
-    pub(super) tracks: BTreeMap<TrackUid, Option<usize>>,
+pub(crate) struct Bindings<'a> {
+    pub(crate) tracks: BTreeMap<TrackUid, Option<usize>>,
     pub(super) has_anonymous_tracks: bool,
-    pub(super) streams: BTreeMap<TrackUid, &'a Stream>,
-    pub(super) unattributed: Vec<&'a Stream>,
+    pub(crate) streams: BTreeMap<TrackUid, &'a Stream>,
+    pub(crate) unattributed: Vec<&'a Stream>,
 }
 
 impl<'a> Bindings<'a> {
     // Don't infer a mapping here. Check that the supplied keys/selectors are
     // usable before indexing even if the caller supplied an incomplete blocker list.
-    pub(super) fn new(inv: &'a Inventory, blockers: &mut Vec<Blocker>) -> Self {
+    pub(crate) fn new(inv: &'a Inventory, blockers: &mut Vec<Blocker>) -> Self {
         let tracks = index(inv.tracks.iter().map(|t| t.uid));
         let local_ids = index(inv.tracks.iter().map(|t| t.mkvmerge_id));
         let indices = index(inv.streams.iter().map(|s| s.global_index));

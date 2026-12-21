@@ -1,0 +1,91 @@
+# Ejemplo consultivo. Los IDs son lógicos; ningún perfil autoriza descartar pistas.
+policy_version = 1
+
+[libraries]
+movies = "movies"
+tv = "tv"
+anime = "anime"
+kids = "kids"
+documentaries = "documentaries"
+
+# Etiquetas de presentación por clave exacta, nunca a la inversa.
+# Sin región demostrada (es/spa) no se elige ninguna de estas etiquetas regionales.
+[naming.languages]
+es-ES = "Español"
+es-419 = "Español Latino"
+es-MX = "Español Latino"
+en = "Inglés"
+ja = "Japonés"
+
+[naming.codecs]
+aac = "AAC"
+ac3 = "AC-3"
+eac3 = "E-AC-3"
+truehd = "TrueHD"
+flac = "FLAC"
+dts = "DTS"
+opus = "Opus"
+vorbis = "Vorbis"
+mp3 = "MP3"
+
+[naming.roles]
+forced = "Forzados"
+sdh = "SDH"
+closed_captions = "CC"
+commentary = "Comentarios"
+signs_songs = "Carteles y canciones"
+descriptive = "Descriptivos"
+
+[templates.audio_parens]
+scope = "audio"
+text = "{language} ({codec} {layout})"
+
+[templates.sub_language]
+scope = "subtitle"
+text = "{language}"
+
+[templates.sub_role]
+scope = "subtitle"
+text = "{language} ({role})"
+
+[rules.hdr]
+scope = "video"
+priority = 100
+when = "video.dynamic_range == 'hdr'"
+action = { kind = "prefer_preserve" }
+
+# Solo un rol completo corroborado selecciona el título sin sufijo.
+# Sin rol probado no se puede formar un título: conservar y revisar.
+[rules.full_language_only]
+scope = "subtitle"
+priority = 10
+when = "subtitle.role == 'full'"
+action = { kind = "use_title", template = "sub_language" }
+
+# El orden es una preferencia entre pistas conservadas, no una lista de admisión.
+[profiles.base]
+audio_order = ["es-ES", "en", "es-419", "es-MX"]
+subtitle_order = ["es-ES", "en", "es-419", "es-MX"]
+outside_subtitle_review = []
+coverage_variants = ["es-ES", "es-419", "es-MX"]
+prefer_original_audio = true
+audio_title = "audio_parens"
+subtitle_title = "sub_role"
+rules = ["hdr", "full_language_only"]
+
+[profiles.movies]
+extends = "base"
+
+[profiles.tv]
+extends = "base"
+
+[profiles.anime]
+extends = "base"
+audio_order = ["ja", "es-ES", "en", "es-419", "es-MX"]
+subtitle_order = ["es-ES", "en", "ja", "es-419", "es-MX"]
+
+[profiles.kids]
+extends = "tv"
+
+[profiles.documentaries]
+extends = "base"

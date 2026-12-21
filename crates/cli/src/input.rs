@@ -90,7 +90,18 @@ fn regular(path: &Path) -> std::io::Result<File> {
     if !fs::metadata(path)?.is_file() {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
-    File::open(path)
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
 }
 
 pub(super) fn media(path: &Path) -> Result<(String, i64), Error> {
@@ -109,19 +120,26 @@ pub(super) fn media(path: &Path) -> Result<(String, i64), Error> {
     ))
 }
 
-pub(super) fn profile(path: &Path, name: &str) -> Result<Profile, Error> {
-    const MAX: u64 = 1 << 20;
+/// One extra byte lets each schema diagnose its own size limit without
+/// accepting a truncated document. Never follow an unbounded stream.
+pub(super) fn config_bytes(path: &Path, max: usize) -> std::io::Result<Vec<u8>> {
     if !local(path) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let mut bytes = Vec::new();
+    regular(path)?
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub(super) fn profile(path: &Path, name: &str) -> Result<Profile, Error> {
+    const MAX: usize = 1 << 20;
+    let bytes = config_bytes(path, MAX).map_err(|_| Error::Profile)?;
+    if bytes.len() > MAX {
         return Err(Error::Profile);
     }
-    let file = regular(path).map_err(|_| Error::Profile)?;
-    let mut text = String::new();
-    file.take(MAX + 1)
-        .read_to_string(&mut text)
-        .map_err(|_| Error::Profile)?;
-    if text.len() as u64 > MAX {
-        return Err(Error::Profile);
-    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| Error::Profile)?;
     let mut root: toml::Table = text.parse().map_err(|_| Error::Profile)?;
     if root
         .keys()

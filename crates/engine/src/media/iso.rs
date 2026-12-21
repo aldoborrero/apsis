@@ -34,7 +34,7 @@ sel sga shn sid sma smj smn sms snk sog srn srr suk sus sux syc syr tem ter tet 
 tlh tli tmh tog tpi tsi tum tvl tyv udm uga umb vai vot wal war was xal yao yap zap zbl zen
 zgh zun zza yue cmn nan";
 
-pub(super) fn canonical_base(code: &str) -> Option<&'static str> {
+pub(crate) fn canonical_base(code: &str) -> Option<&'static str> {
     static ALIASES: LazyLock<BTreeMap<&str, &str>> = LazyLock::new(|| {
         let mut aliases = BTreeMap::new();
         for group in LANGUAGES.split_ascii_whitespace() {
