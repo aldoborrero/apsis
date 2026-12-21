@@ -3,6 +3,8 @@
 mod bind;
 mod decide;
 mod preferences;
+#[cfg(unix)]
+pub use bind::bind_observation;
 pub(crate) use bind::source_id;
 pub use bind::{BoundFacts, bind_facts};
 
@@ -91,10 +93,32 @@ impl CompiledPolicy {
         ff: Capture<'_>,
     ) -> Result<Evaluation, UnknownLibrary> {
         let p = self.resolve(id)?;
-        match bind_facts(mkv, ff) {
+        self.evaluate_binding(id, p, mkv, ff, bind_facts(mkv, ff))
+    }
+    #[cfg(unix)]
+    pub fn evaluate_observation(
+        &self,
+        id: &LibraryId,
+        mkv: Capture<'_>,
+        ff: Capture<'_>,
+        obs: &crate::media::validation::physical::TrackObservation,
+    ) -> Result<Evaluation, UnknownLibrary> {
+        let p = self.resolve(id)?;
+        self.evaluate_binding(id, p, mkv, ff, bind_observation(mkv, ff, obs))
+    }
+    fn evaluate_binding(
+        &self,
+        id: &LibraryId,
+        p: &ResolvedProfile,
+        mkv: Capture<'_>,
+        ff: Capture<'_>,
+        facts: Result<BoundFacts, BlockCode>,
+    ) -> Result<Evaluation, UnknownLibrary> {
+        match facts {
             Ok(bound) => self.evaluate(id, &bound),
             Err(e) => {
-                let source = (mkv.source == ff.source).then(|| bind::source_id(mkv.source));
+                let source = (e != BlockCode::SourceMismatch && mkv.source == ff.source)
+                    .then(|| bind::source_id(mkv.source));
                 Ok(self
                     .header(id, p, source.as_deref())
                     .finish(Err(e), DecisionLog::default()))

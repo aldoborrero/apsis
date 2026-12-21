@@ -99,17 +99,17 @@ pub(super) async fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode
             #[cfg(target_os = "linux")]
             {
                 if matches!(op, Observation::Plan) {
-                    let (_, plan) = crate::media::observe(&path, |mkv, ff| {
+                    let plan = crate::media::observe_policy(&path, |mkv, ff, obs| {
                         compiled
-                            .plan_captures(&library, mkv, ff)
+                            .plan_observation(&library, mkv, ff, obs)
                             .map_err(|_| Error::UnknownLibrary)
                     })
                     .await?;
                     return Ok(success(Some("policy"), plan.report()));
                 }
-                let (_, evaluation) = crate::media::observe(&path, |mkv, ff| {
+                let evaluation = crate::media::observe_policy(&path, |mkv, ff, obs| {
                     compiled
-                        .evaluate_captures(&library, mkv, ff)
+                        .evaluate_observation(&library, mkv, ff, obs)
                         .map_err(|_| Error::UnknownLibrary)
                 })
                 .await?;

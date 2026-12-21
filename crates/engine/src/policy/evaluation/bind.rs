@@ -1,6 +1,10 @@
 //! The public boundary takes paired captures, not a deserializable assertion of
 //! UID mappings. Source stat equality is checked before observing either capture.
+#[cfg(unix)]
+mod native;
 mod planning;
+#[cfg(unix)]
+pub use native::bind_observation;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
@@ -12,7 +16,8 @@ use crate::media::{
     inventory::build_inventory,
     languages::analyze_bound_languages,
     model::{
-        Capture, EvidenceState, Inventory, Role, Stream, Track, TrackKind, TrackLanguage, TrackUid,
+        Capture, EvidenceState, Inventory, LanguageReport, Role, Stream, Track, TrackKind,
+        TrackLanguage, TrackUid,
     },
     policy::{
         Protection, layout_aliases, probe_tags, props, protection, technical_components, titles,
@@ -35,6 +40,18 @@ pub struct BoundFacts {
 /// Prior to product I/O: caller supplies bounded, successful, metadata-only
 /// observations of a pinned source (or synthetic fixtures). No file access.
 pub fn bind_facts(mkv: Capture<'_>, ff: Capture<'_>) -> Result<BoundFacts, BlockCode> {
+    let inv = inventory(mkv, ff)?;
+    bind_inventory(&inv, |inv, view| {
+        let (report, negated) = analyze_bound_languages(inv, view, vec![]);
+        Ok(Readings {
+            report,
+            negated,
+            native: BTreeMap::new(),
+        })
+    })
+}
+
+fn inventory(mkv: Capture<'_>, ff: Capture<'_>) -> Result<Inventory, BlockCode> {
     if mkv.source != ff.source {
         return Err(BlockCode::SourceMismatch);
     }
@@ -44,8 +61,7 @@ pub fn bind_facts(mkv: Capture<'_>, ff: Capture<'_>) -> Result<BoundFacts, Block
     {
         return Err(BlockCode::CaptureLimit);
     }
-    let inv = build_inventory(mkv, ff).map_err(|_| BlockCode::Inventory)?;
-    bind_inventory(&inv)
+    build_inventory(mkv, ff).map_err(|_| BlockCode::Inventory)
 }
 
 pub(super) struct Row {
@@ -411,7 +427,23 @@ pub(crate) fn source_id(id: &crate::media::model::SourceIdentity) -> String {
     hash.update(id.ctime_ns.to_be_bytes());
     format!("{:x}", hash.finalize())
 }
-fn bind_inventory(inv: &Inventory) -> Result<BoundFacts, BlockCode> {
+struct Readings {
+    report: LanguageReport,
+    negated: BTreeSet<TrackUid>,
+    native: BTreeMap<TrackUid, NativeChecks>,
+}
+
+struct NativeChecks {
+    original: Option<bool>,
+    protections_observed: bool,
+    ordinary_candidate: bool,
+    default: Option<bool>,
+}
+
+fn bind_inventory(
+    inv: &Inventory,
+    read: impl FnOnce(&Inventory, &Bindings<'_>) -> Result<Readings, BlockCode>,
+) -> Result<BoundFacts, BlockCode> {
     if inv.tracks.len().max(inv.streams.len()) > predicates::MAX_TRACKS {
         return Err(BlockCode::LimitExceeded(Limit::Tracks));
     }
@@ -454,7 +486,11 @@ fn bind_inventory(inv: &Inventory) -> Result<BoundFacts, BlockCode> {
             incumbents.push((None, bounded(name)?));
         }
     }
-    let (report, negated_original) = analyze_bound_languages(inv, &view, blockers);
+    let Readings {
+        report,
+        negated,
+        native,
+    } = read(inv, &view)?;
     if report.source != inv.source || !report.blockers.is_empty() {
         return Err(BlockCode::IncompleteJoin);
     }
@@ -474,17 +510,19 @@ fn bind_inventory(inv: &Inventory) -> Result<BoundFacts, BlockCode> {
             bound_languages += 1;
             Some(report.by_uid.get(&uid).ok_or(BlockCode::IncompleteJoin)?)
         };
-        rows.insert(
-            uid,
-            read_row(
-                scope,
-                track,
-                s,
-                lang,
-                negated_original.contains(&uid),
-                &names[&uid],
-            ),
-        );
+        let mut row = read_row(scope, track, s, lang, negated.contains(&uid), &names[&uid]);
+        if let Some(check) = native.get(&uid) {
+            if check.original.is_none() {
+                row.original = Fact::Missing;
+            }
+            if !check.protections_observed {
+                row.role = Fact::Missing;
+            }
+            if !check.ordinary_candidate && matches!(row.gate, Gate::Eligible | Gate::CompareOnly) {
+                row.gate = Gate::Uncertain;
+            }
+        }
+        rows.insert(uid, row);
     }
     if bound_languages != report.by_uid.len() {
         return Err(BlockCode::IncompleteJoin);
@@ -497,7 +535,7 @@ fn bind_inventory(inv: &Inventory) -> Result<BoundFacts, BlockCode> {
         Fact::Missing
     };
     Ok(BoundFacts {
-        planning: planning::project(inv, &view, &rows, &names)?,
+        planning: planning::project(inv, &view, &rows, &names, &native)?,
         source: source_id(&inv.source),
         container,
         rows,

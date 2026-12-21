@@ -99,7 +99,7 @@ fn note(scope: Scope, uid: Option<TrackUid>, field: &'static str, reason: &'stat
 }
 
 impl CompiledPolicy {
-    /// CLI boundary: a single pair from the checked FD (or synthetic captures).
+    /// Capture-only compatibility API; not the native CLI path.
     pub fn plan_captures(
         &self,
         id: &LibraryId,
@@ -107,10 +107,32 @@ impl CompiledPolicy {
         ff: Capture<'_>,
     ) -> Result<PolicyPlan, UnknownLibrary> {
         let p = self.resolve(id)?;
-        match policy::bind_facts(mkv, ff) {
+        self.plan_binding(id, p, mkv, ff, policy::bind_facts(mkv, ff))
+    }
+    #[cfg(unix)]
+    pub fn plan_observation(
+        &self,
+        id: &LibraryId,
+        mkv: Capture<'_>,
+        ff: Capture<'_>,
+        obs: &crate::media::validation::physical::TrackObservation,
+    ) -> Result<PolicyPlan, UnknownLibrary> {
+        let p = self.resolve(id)?;
+        self.plan_binding(id, p, mkv, ff, policy::bind_observation(mkv, ff, obs))
+    }
+    fn plan_binding(
+        &self,
+        id: &LibraryId,
+        p: &ResolvedProfile,
+        mkv: Capture<'_>,
+        ff: Capture<'_>,
+        facts: Result<BoundFacts, BlockCode>,
+    ) -> Result<PolicyPlan, UnknownLibrary> {
+        match facts {
             Ok(facts) => self.plan_bound(id, &facts),
             Err(e) => {
-                let source = (mkv.source == ff.source).then(|| policy::source_id(mkv.source));
+                let source = (e != BlockCode::SourceMismatch && mkv.source == ff.source)
+                    .then(|| policy::source_id(mkv.source));
                 Ok(self.plan_header(id, p, source).blocked(e))
             }
         }

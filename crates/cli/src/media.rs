@@ -9,6 +9,10 @@ use apsis_engine::media::{
         BlockerCode, Capture, Inventory, InventoryError, LibraryKind, SourceIdentity, TrackKind,
     },
     policy, preservation,
+    validation::{
+        NotProven,
+        physical::{TrackObservation, read_observation},
+    },
 };
 use serde_json::{Value, json};
 use tokio::process::Command;
@@ -171,11 +175,18 @@ fn unknown_stream_codec(inventory: &Inventory) -> bool {
     })
 }
 
+#[derive(Clone, Copy)]
+struct Pinned<'a> {
+    file: &'a File,
+    source: &'a SourceIdentity,
+    names: [&'a Path; 2],
+}
+
 /// Open once and observe the same local inode on both channels. The consumer
 /// runs only after the final identity check and the diagnostic gate.
-pub(super) async fn observe<T>(
+async fn observe<T>(
     path: &Path,
-    consume: impl FnOnce(Capture<'_>, Capture<'_>) -> Result<T, Error>,
+    consume: impl FnOnce(Pinned<'_>, Capture<'_>, Capture<'_>) -> Result<T, Error>,
 ) -> Result<(PathBuf, T), Error> {
     if !input::local(path) {
         return Err(Error::Input);
@@ -195,18 +206,55 @@ pub(super) async fn observe<T>(
         return Err(Error::Input);
     }
     let source = identity(&metadata);
+    let pin = Pinned {
+        file: &file,
+        source: &source,
+        names: [path, &resolved],
+    };
     let result = observe_pinned(
         &file,
         &source,
-        || validate(&source, &file, [path, &resolved]),
-        consume,
+        || validate(pin.source, pin.file, pin.names),
+        |mkv, ff| consume(pin, mkv, ff),
     )
     .await?;
     Ok((resolved, result))
 }
 
+pub(super) async fn observe_policy<T>(
+    path: &Path,
+    consume: impl FnOnce(Capture<'_>, Capture<'_>, &TrackObservation) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let (_, value) = observe(path, |pin, mkv, ff| {
+        let native = read_observation(pin.file, pin.source);
+        // Both pathnames must still designate the same source, including on
+        // a native layout error. No reopen and no capture-only retry.
+        validate(pin.source, pin.file, pin.names)?;
+        let obs = native.map_err(|e| match e {
+            NotProven::SourceMismatch if pin.file.metadata().is_ok_and(|m| m.nlink() != 1) => {
+                Error::MediaTool(
+                    "media_metadata",
+                    "Native track evidence requires a single-link source.",
+                )
+            }
+            NotProven::SourceMismatch => Error::SourceChanged,
+            NotProven::Limit => Error::MediaTool(
+                "media_limit",
+                "Native track metadata exceeds the supported limit.",
+            ),
+            _ => Error::MediaTool(
+                "media_metadata",
+                "Native track metadata is unavailable for this layout.",
+            ),
+        })?;
+        consume(mkv, ff, &obs)
+    })
+    .await?;
+    Ok(value)
+}
+
 pub(super) async fn inspect(path: &Path, library: LibraryKind) -> Result<Value, Error> {
-    let (resolved, inventory) = observe(path, build_inventory).await?;
+    let (resolved, inventory) = observe(path, |_, m, f| build_inventory(m, f)).await?;
     Ok(report(
         inventory,
         library,

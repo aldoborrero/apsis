@@ -114,17 +114,36 @@ pub fn project<'a>(
         if obs.source != i.source {
             return Err(BindingError::Source);
         }
-        let v = Bindings::new(i, b);
+        Some((i, Bindings::new(i, b)))
+    } else {
+        None
+    };
+    let by_uid = project_rows(obs, bindings.as_ref().map(|(i, v)| (*i, v)), project_row)?;
+    Ok(Projection {
+        source: &obs.source,
+        by_uid,
+        inventory_blockers: blockers,
+    })
+}
+
+/// The policy binder has already checked the complete inventory and built the
+/// unique address index. Reuse it rather than correlating the same tools twice.
+pub(crate) fn project_rows<'a, T>(
+    obs: &'a TrackObservation,
+    bindings: Option<(&Inventory, &Bindings<'_>)>,
+    row: impl Fn(&'a PhysicalEntry, Option<(&Track, Option<&Stream>)>) -> T,
+) -> Result<BTreeMap<TrackUid, T>, BindingError> {
+    if let Some((inv, v)) = bindings {
+        if obs.source != inv.source {
+            return Err(BindingError::Source);
+        }
         if v.has_anonymous_tracks
             || v.tracks.keys().ne(obs.entries.keys())
             || v.tracks.values().any(Option::is_none)
         {
             return Err(BindingError::UidSet);
         }
-        Some((i, v))
-    } else {
-        None
-    };
+    }
     let mut by_uid = BTreeMap::new();
     for (&uid, entry) in &obs.entries {
         let probe = if let Some((i, v)) = &bindings {
@@ -154,13 +173,9 @@ pub fn project<'a>(
         } else {
             None
         };
-        by_uid.insert(uid, project_row(entry, probe));
+        by_uid.insert(uid, row(entry, probe));
     }
-    Ok(Projection {
-        source: &obs.source,
-        by_uid,
-        inventory_blockers: blockers,
-    })
+    Ok(by_uid)
 }
 
 fn check_address(uid: TrackUid, entry: &PhysicalEntry, t: &Track) -> Result<(), BindingError> {
@@ -246,6 +261,20 @@ fn project_row<'a>(
     entry: &'a PhysicalEntry,
     probe: Option<(&Track, Option<&Stream>)>,
 ) -> ProjectedTrack<'a> {
+    native_track(entry, probe).0
+}
+
+/// Additional policy facts from the same interpretation. A corroborated bare
+/// declaration with an unresolved region is not a renderable language pair.
+pub(crate) struct PolicyNotes {
+    pub(crate) bare_language: bool,
+    pub(crate) negates_original: bool,
+}
+
+pub(crate) fn native_track<'a>(
+    entry: &'a PhysicalEntry,
+    probe: Option<(&Track, Option<&Stream>)>,
+) -> (ProjectedTrack<'a>, PolicyNotes) {
     let p = &entry.fields;
     let mut f = Findings::default();
     let legacy = legacy_spelling(p).map(|s| declared(s, LanguageElement::Legacy, &mut f));
@@ -293,9 +322,9 @@ fn project_row<'a>(
     if hints.negates_original && flag_roles.contains(&Role::Original) {
         f.conflict("title_flag_disagreement");
     }
-    let mut corroboration = Corroboration::default();
+    let mut agreement = (Corroboration::default(), false);
     if let Some((t, s)) = probe {
-        corroboration = compare_tools(
+        agreement = compare_tools(
             t,
             s,
             p,
@@ -311,20 +340,27 @@ fn project_row<'a>(
             region = None;
         }
     }
-    ProjectedTrack {
-        physical: entry,
-        effective,
-        corroboration,
-        evidence: SemanticEvidence {
-            language,
-            region,
-            title_regions: hints.regions,
-            title_roles: hints.roles,
-            flag_roles,
-            state: f.state(),
-            reasons: f.reasons,
+    let (corroboration, bare_language) = agreement;
+    (
+        ProjectedTrack {
+            physical: entry,
+            effective,
+            corroboration,
+            evidence: SemanticEvidence {
+                language,
+                region,
+                title_regions: hints.regions,
+                title_roles: hints.roles,
+                flag_roles,
+                state: f.state(),
+                reasons: f.reasons,
+            },
         },
-    }
+        PolicyNotes {
+            bare_language,
+            negates_original: hints.negates_original,
+        },
+    )
 }
 
 fn role_bit(e: &EffectiveTrack<'_>, role: Role, key: &str) -> Option<bool> {
@@ -387,7 +423,7 @@ fn compare_tools(
     base: Option<&str>,
     region: Option<&str>,
     f: &mut Findings,
-) -> Corroboration {
+) -> (Corroboration, bool) {
     if paired.is_none() {
         if t.mapping == Mapping::Conflict {
             f.conflict("mapping_conflict");
@@ -446,13 +482,21 @@ fn compare_tools(
             f.conflict("flag_disagreement");
         }
     }
-    let language_pair = base
-        .filter(|_| f.state() == EvidenceState::Consistent)
-        .and_then(|b| agreement::language_pair(p, e.language, b, region, [iso, ietf, ff]));
-    Corroboration {
-        name: p.name.is_some() && names.iter().all(|n| *n == p.name.as_deref()),
-        language_pair,
-    }
+    let pair = || agreement::language_pair(p, e.language, base?, region, [iso, ietf, ff]);
+    let language_pair = (f.state() == EvidenceState::Consistent)
+        .then(pair)
+        .flatten();
+    let bare_language = region.is_none()
+        && f.reasons.len() == 1
+        && f.reasons.contains("region_unconfirmed")
+        && pair().is_some();
+    (
+        Corroboration {
+            name: p.name.is_some() && names.iter().all(|n| *n == p.name.as_deref()),
+            language_pair,
+        },
+        bare_language,
+    )
 }
 
 #[cfg(test)]

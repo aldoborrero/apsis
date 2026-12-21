@@ -1,7 +1,7 @@
 //! Project only bounded, verified observations. Nothing here selects a target.
 use super::{
-    BTreeMap, Bindings, BlockCode, Fact, Gate, Inventory, Row, Stream, Track, TrackKind, TrackUid,
-    Value, bit_pair, complete_role_observation, props,
+    BTreeMap, Bindings, BlockCode, Fact, Gate, Inventory, NativeChecks, Row, Stream, Track,
+    TrackKind, TrackUid, Value, bit_pair, complete_role_observation, props,
 };
 use crate::{
     plan::policy::{PlanEvidence, VideoEvidence},
@@ -40,6 +40,7 @@ pub(super) fn project(
     view: &Bindings<'_>,
     rows: &BTreeMap<TrackUid, Row>,
     names: &BTreeMap<TrackUid, Vec<String>>,
+    native: &BTreeMap<TrackUid, NativeChecks>,
 ) -> Result<PlanEvidence, BlockCode> {
     let mut audio = Vec::new();
     let mut videos = BTreeMap::new();
@@ -54,10 +55,14 @@ pub(super) fn project(
         if t.kind == TrackKind::Audio {
             audio.push(uid);
             ordinary_audio &= matches!(rows[&uid].gate, Gate::Eligible);
+            // A schema default is not an explicitly designated audio default.
+            ordinary_audio &= native.get(&uid).is_none_or(|c| c.default.is_some());
             defaults +=
                 usize::from(bit_pair(t, stream, "default_track", "default") == Fact::Known(true));
         } else if t.kind == TrackKind::Video {
-            videos.insert(uid, video(t, stream, &names[&uid]));
+            let mut observed = video(t, stream, &names[&uid]);
+            observed.ordinary &= native.get(&uid).is_none_or(|c| c.ordinary_candidate);
+            videos.insert(uid, observed);
         }
     }
     let order_verified = audio

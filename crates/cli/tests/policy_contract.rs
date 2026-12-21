@@ -1,9 +1,14 @@
 //! Synthetic Linux CLI + engine parity; no external media, plugin or service.
 #![cfg(target_os = "linux")]
+#[path = "policy_contract/entries.rs"]
+mod entries;
+#[path = "policy_contract/native.rs"]
+mod native;
 use apsis_engine::{
     media::model::{Capture, SourceIdentity},
     policy,
 };
+use entries::{element, media};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -14,8 +19,8 @@ use std::{
 };
 
 const CONFIG: &str = include_str!("../../../examples/unmanic/apsis.toml");
-const MKV: &str = r#"{"container":{"type":"Matroska","supported":true,"recognized":true},"errors":[],"warnings":[],"tracks":[{"id":9,"type":"video","properties":{"uid":70,"codec_id":"V_AV1","track_name":"PRIVATE_TITLE"}}],"attachments":[],"chapters":[],"global_tags":[],"track_tags":[]}"#;
-const FF: &str = r#"{"format":{"format_name":"matroska,webm","filename":"PRIVATE_PATH"},"chapters":[],"streams":[{"index":11,"codec_type":"video","codec_name":"av1","height":720,"color_transfer":"bt709","disposition":{"attached_pic":0}}]}"#;
+const MKV: &str = r#"{"container":{"type":"Matroska","supported":true,"recognized":true},"errors":[],"warnings":[],"tracks":[{"id":9,"type":"video","properties":{"uid":70,"number":3,"codec_id":"V_AV1","track_name":"PRIVATE_TITLE"}}],"attachments":[],"chapters":[],"global_tags":[],"track_tags":[]}"#;
+const FF: &str = r#"{"format":{"format_name":"matroska,webm","filename":"PRIVATE_PATH"},"chapters":[],"streams":[{"index":11,"codec_type":"video","codec_name":"av1","height":720,"color_transfer":"bt709","tags":{"title":"PRIVATE_TITLE"},"disposition":{"attached_pic":0}}]}"#;
 const MEDIA: &str = "-PRIVATE_MEDIA";
 const EXPLAIN: &[&str] = &[
     "explain",
@@ -44,7 +49,7 @@ impl Fixture {
         let fx = Self(root);
         fs::write(
             fx.0.join(MEDIA),
-            b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska",
+            media(70, 1, &[element(&[0x53, 0x6e], b"PRIVATE_TITLE")]),
         )
         .unwrap();
         fx.config(CONFIG);
@@ -65,9 +70,12 @@ impl Fixture {
         fs::read_to_string(self.0.join("calls")).unwrap_or_default()
     }
     fn run(&self, args: &[&str], exit: i32) -> (String, Value) {
+        self.run_with_path(args, exit, self.0.as_os_str())
+    }
+    fn run_with_path(&self, args: &[&str], exit: i32, path: &std::ffi::OsStr) -> (String, Value) {
         let out = Command::new(env!("CARGO_BIN_EXE_apsis"))
             .current_dir(&self.0)
-            .env("PATH", &self.0)
+            .env("PATH", path)
             .arg("policy")
             .args(args)
             .output()
@@ -195,8 +203,13 @@ fn explanation_is_exact_engine_wire_for_one_pair_on_the_checked_inode() {
         mtime_ns: ns(m.mtime(), m.mtime_nsec()),
         ctime_ns: ns(m.ctime(), m.ctime_nsec()),
     };
+    let obs = apsis_engine::media::validation::physical::read_observation(
+        &fs::File::open(fx.0.join(MEDIA)).unwrap(),
+        &source,
+    )
+    .unwrap();
     let e = compiled
-        .evaluate_captures(
+        .evaluate_observation(
             &"kids".to_string().try_into().unwrap(),
             Capture {
                 source: &source,
@@ -206,6 +219,7 @@ fn explanation_is_exact_engine_wire_for_one_pair_on_the_checked_inode() {
                 source: &source,
                 json: FF,
             },
+            &obs,
         )
         .unwrap();
     let (wire, resp) = fx.run(EXPLAIN, 0);
@@ -256,8 +270,13 @@ fn plan_is_one_pair_on_the_checked_inode_and_never_a_job() {
         ctime_ns: ns(m.ctime(), m.ctime_nsec()),
     };
     let compiled = policy::compile_policy(CONFIG.as_bytes()).unwrap();
+    let obs = apsis_engine::media::validation::physical::read_observation(
+        &fs::File::open(fx.0.join(MEDIA)).unwrap(),
+        &source,
+    )
+    .unwrap();
     let expected = compiled
-        .plan_captures(
+        .plan_observation(
             &"kids".to_owned().try_into().unwrap(),
             Capture {
                 source: &source,
@@ -267,6 +286,7 @@ fn plan_is_one_pair_on_the_checked_inode_and_never_a_job() {
                 source: &source,
                 json: FF,
             },
+            &obs,
         )
         .unwrap();
     let (wire, resp) = fx.run(&args, 0);
@@ -322,7 +342,12 @@ fn opt_in_codec_drift_reports_review_on_one_probe_pair() {
     let fx = Fixture::new();
     let mut m: Value = serde_json::from_str(MKV).unwrap();
     let mut f: Value = serde_json::from_str(FF).unwrap();
-    m["tracks"][0]["properties"] = json!({"uid":9_007_199_254_740_993_u64,"codec_id":"V_AV1","enabled_track":true,"default_track":true,"forced_track":false,"flag_commentary":false,"flag_original":false,"flag_hearing_impaired":false,"flag_visual_impaired":false,"flag_text_descriptions":false,"color_transfer_characteristics":1});
+    let fields = (0xab..=0xaf)
+        .map(|id| element(&[0x55, id], &[0]))
+        .collect::<Vec<_>>();
+    fs::write(fx.0.join(MEDIA), media(9_007_199_254_740_993, 1, &fields)).unwrap();
+    f["streams"][0].as_object_mut().unwrap().remove("tags");
+    m["tracks"][0]["properties"] = json!({"uid":9_007_199_254_740_993_u64,"number":3,"codec_id":"V_AV1","enabled_track":true,"default_track":true,"forced_track":false,"flag_commentary":false,"flag_original":false,"flag_hearing_impaired":false,"flag_visual_impaired":false,"flag_text_descriptions":false,"color_transfer_characteristics":1});
     f["streams"][0]["disposition"] = json!({"default":1,"forced":0,"comment":0,"original":0,"captions":0,"hearing_impaired":0,"visual_impaired":0,"descriptions":0,"attached_pic":0,"dub":0,"lyrics":0,"karaoke":0});
     fx.tool("mkvmerge", &m.to_string(), "");
     fx.tool("ffprobe", &f.to_string(), "");
