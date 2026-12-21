@@ -457,9 +457,50 @@ fn test_refused_fields(inv: &Inventory, edit: MetadataEdit) {
     );
 }
 
+// Only the no-editor alias test consumes this root. Work through pinned FDs
+// and create both children exclusively; never adopt an existing fixture.
+fn alias_test_root() -> Option<File> {
+    let root = PathBuf::from(std::env::var_os("APSIS_ALIAS_TEST_ROOT")?);
+    let build = PathBuf::from(std::env::var_os("NIX_BUILD_TOP").expect("missing Nix build top"));
+    assert!(root.is_absolute() && root.parent() == Some(build.as_path()));
+    assert_eq!(root.canonicalize().unwrap(), root);
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let euid: u32 = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|ids| ids.split_whitespace().nth(1))
+        .expect("missing effective uid")
+        .parse()
+        .unwrap();
+    Some(open_alias_dir(&root, euid))
+}
+
+fn open_alias_dir(path: &Path, owner: u32) -> File {
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .unwrap();
+    let pinned = dir.metadata().unwrap();
+    let named = path.symlink_metadata().unwrap();
+    assert_eq!((pinned.dev(), pinned.ino()), (named.dev(), named.ino()));
+    assert_eq!((pinned.uid(), pinned.mode() & 0o7777), (owner, 0o700));
+    dir
+}
+
 #[test]
 fn reject_aliases_stale_and_oversize() {
-    let space = Synthetic(PrivateDir::new().unwrap());
+    let root = alias_test_root();
+    let fresh = |name| {
+        let Some(root) = &root else {
+            return PrivateDir::new().unwrap();
+        };
+        let entry = fd_path(root).join(name);
+        DirBuilder::new().mode(0o700).create(&entry).unwrap();
+        let dir = open_alias_dir(&entry, root.metadata().unwrap().uid());
+        PrivateDir { dir, entry }
+    };
+    let space = Synthetic(fresh("source"));
     let leaf = space.0.fixture();
     let alias = fd_path(&space.0.dir).join("alias");
     fs::write(&alias, b"1").unwrap();
@@ -472,8 +513,11 @@ fn reject_aliases_stale_and_oversize() {
     let pinned = ok(PinnedFixture::open(&space.0));
     fs::rename(&leaf, &alias).unwrap();
     symlink("alias", &leaf).unwrap();
-    assert!(pinned.check().is_err());
-    assert!(IndependentCopy::from_fixture(&pinned).is_err());
+    assert!(matches!(pinned.check(), Err(Error::SourceChanged)));
+    assert!(matches!(
+        IndependentCopy::from_fixture_in(&pinned, fresh("scratch"), |_, _| panic!("stale copy")),
+        Err(Error::SourceChanged)
+    ));
     fs::remove_file(&leaf).unwrap();
     let sized = File::create_new(&leaf).unwrap();
     sized.set_len(MAX_TRIAL_BYTES).unwrap();

@@ -11,11 +11,21 @@ r.crane.buildPackage (
   //
     r.packageSource
       [ ../../../crates/engine ../../../crates/cli ]
-      [ ../../../crates/cli/tests/contract.py ]
+      [ ../../../crates/cli/tests/contract.py r.policyExample ]
   // {
     cargoArtifacts = r.releaseDeps build;
     # Keep the existing black-box Cargo contract suite in the package itself.
     doCheck = true;
+    # The synthetic alias test needs a private fixture root; sandbox /tmp is
+    # not necessarily root-owned. The opt-in editor trials still require /tmp.
+    preCheck = ''
+      APSIS_ALIAS_TEST_ROOT=$(mktemp -d "$NIX_BUILD_TOP/apsis-alias.XXXXXXXX")
+      export APSIS_ALIAS_TEST_ROOT
+    '';
+    postCheck = ''
+      rmdir -- "$APSIS_ALIAS_TEST_ROOT"
+      unset APSIS_ALIAS_TEST_ROOT
+    '';
     nativeCheckInputs = [ pkgs.python3 ] ++ map pkgs.lib.getBin r.mediaTools;
     nativeBuildInputs = [ pkgs.makeWrapper ];
     postInstall = ''

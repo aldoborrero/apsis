@@ -54,7 +54,9 @@ let
         done
       '';
     };
-  allRust = source [ ../crates ] [ ];
+  # The policy contract tests embed this example at compile time.
+  policyExample = ../examples/unmanic/apsis.toml;
+  allRust = source [ ../crates ] [ policyExample ];
   common = {
     # Checks always see real Rust; Crane builds its dependency skeleton from
     # the full workspace. Only the final -p builds apply packageSource.
@@ -95,6 +97,7 @@ in
     crane
     source
     packageSource
+    policyExample
     common
     releaseDeps
     webTools
