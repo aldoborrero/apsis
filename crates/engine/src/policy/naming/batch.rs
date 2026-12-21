@@ -77,6 +77,22 @@ impl CompiledTemplates {
         requests: &BTreeMap<TrackUid, TitleRequest<'_>>,
         incumbents: &[Incumbent<'_>],
     ) -> Result<BTreeMap<TrackUid, TitleDecision>, BatchError> {
+        self.propose_with_equality(requests, incumbents, false)
+    }
+
+    pub(crate) fn propose_with_equality(
+        &self,
+        requests: &BTreeMap<TrackUid, TitleRequest<'_>>,
+        incumbents: &[Incumbent<'_>],
+        literal: bool,
+    ) -> Result<BTreeMap<TrackUid, TitleDecision>, BatchError> {
+        let unchanged = |current: &str, target: &str| {
+            if literal && current != target {
+                TitleDecision::Review(ReviewReason::UncertainTitle)
+            } else {
+                TitleDecision::Unchanged
+            }
+        };
         let mut existing = BTreeMap::new();
         let mut by_owner: BTreeMap<TrackUid, BTreeSet<String>> = BTreeMap::new();
         let mut observe = |owner: Option<TrackUid>, title: &str| {
@@ -103,13 +119,10 @@ impl CompiledTemplates {
             let decision = match request.gate {
                 TitleGate::CompareOnly { current } => {
                     observe(Some(uid), current);
-                    if template
-                        .render(request.facts, &self.naming)
-                        .is_ok_and(|target| {
-                            ComposingNormalizer::new_nfc().normalize(current) == target
-                        })
+                    if let Ok(target) = template.render(request.facts, &self.naming)
+                        && ComposingNormalizer::new_nfc().normalize(current) == target
                     {
-                        TitleDecision::Unchanged
+                        unchanged(current, &target)
                     } else {
                         TitleDecision::Review(ReviewReason::ProtectedTitle)
                     }
@@ -123,7 +136,7 @@ impl CompiledTemplates {
                         Ok(target)
                             if ComposingNormalizer::new_nfc().normalize(current) == target =>
                         {
-                            TitleDecision::Unchanged
+                            unchanged(current, &target)
                         }
                         Ok(target) => {
                             let key = name_key(&target);

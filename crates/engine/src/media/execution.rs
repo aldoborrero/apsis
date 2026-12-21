@@ -1,6 +1,10 @@
 //! Authorization for a disposable metadata-edit trial, never for a library file.
 //! No command strings, deserialization, remediation, or default selection of edits.
 
+mod metadata;
+pub(crate) use metadata::{AudioDeclarations, AudioSlice, JointIntent};
+pub use metadata::{AudioMetadataDelta, AudioMetadataTarget, LanguagePair};
+
 use std::collections::BTreeSet;
 
 use super::{
@@ -36,6 +40,10 @@ pub enum TrialVeto {
     SourceChanged,
     Blocked,
     NotAuthorized,
+}
+
+fn valid_trial_name(target: &str) -> bool {
+    !target.is_empty() && target.len() <= 128 && !target.chars().any(char::is_control)
 }
 
 impl DisposableCopyTrial {
@@ -153,9 +161,7 @@ impl DisposableCopyTrial {
                 || d.reasons != ["preserve_audio"]
                 || e.language.is_some()
                 || e.language_ietf.is_some()
-                || target.is_empty()
-                || target.len() > 128
-                || target.chars().any(char::is_control)
+                || !valid_trial_name(target)
             {
                 return Err(TrialVeto::NotAuthorized);
             }

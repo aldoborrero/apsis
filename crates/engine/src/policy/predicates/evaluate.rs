@@ -86,6 +86,17 @@ impl CompiledPredicates {
         container: Fact<&str>,
         tracks: &[Track<'_>],
     ) -> Result<PredicateReport<'_>, EvaluationError> {
+        self.evaluate_after(profile, container, tracks, Cost::default())
+    }
+
+    /// A counterfactual is part of the original request, not a fresh CEL budget.
+    pub(crate) fn evaluate_after(
+        &self,
+        profile: &ProfileId,
+        container: Fact<&str>,
+        tracks: &[Track<'_>],
+        mut cost: Cost,
+    ) -> Result<PredicateReport<'_>, EvaluationError> {
         let rules = self
             .profiles
             .get(profile)
@@ -97,10 +108,13 @@ impl CompiledPredicates {
         subjects.insert(Scope::File, vec![None]);
         let mut uids = BTreeSet::new();
         let field = Field::FileContainer;
-        let mut cost = Cost {
-            fact_bytes: field.checked_bytes(field.read(container, None)?)?,
-            ..Cost::default()
-        };
+        let prior_evaluations = cost.evaluations;
+        cost.fact_bytes = bounded_sum(
+            cost.fact_bytes,
+            field.checked_bytes(field.read(container, None)?)?,
+            MAX_FACT_BYTES,
+            Limit::FactBytes,
+        )?;
         for &track in tracks {
             if !uids.insert(track.uid) {
                 return Err(EvaluationError::DuplicateUid);
@@ -118,7 +132,7 @@ impl CompiledPredicates {
             let p = &self.programs[id];
             cost.add(subjects.get(&p.scope).map_or(0, Vec::len), p.nodes)?;
         }
-        let mut rows = Vec::with_capacity(cost.evaluations);
+        let mut rows = Vec::with_capacity(cost.evaluations - prior_evaluations);
         for (scope, mut group) in subjects {
             group.sort_by_key(|t| t.map(|t| t.uid));
             for track in group {

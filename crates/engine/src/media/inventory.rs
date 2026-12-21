@@ -152,7 +152,7 @@ fn split(
 fn index(v: Option<&Value>) -> Option<u32> {
     v?.as_u64()?.try_into().ok()
 }
-pub(super) fn uid(v: Option<&Value>) -> Option<TrackUid> {
+pub(crate) fn uid(v: Option<&Value>) -> Option<TrackUid> {
     let v = v?;
     if v.is_string() {
         return TrackUid::deserialize(v).ok();

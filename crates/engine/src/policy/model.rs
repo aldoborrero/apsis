@@ -232,6 +232,8 @@ impl Default for VideoPreference {
 #[serde(deny_unknown_fields)]
 pub(super) struct ProfileDef {
     pub extends: Option<ProfileId>,
+    #[serde(default)]
+    pub normalize_audio_metadata: bool,
     pub reorder_audio: Option<bool>,
     pub video: Option<VideoPreference>,
     pub audio_order: Option<Vec<Tag>>,
@@ -255,6 +257,8 @@ pub struct Sourced<T> {
 pub struct ResolvedProfile {
     /// Root to leaf, inclusive.
     pub lineage: Vec<ProfileId>,
+    /// Unlike presentation preferences, this opt-in is local and never inherited.
+    pub normalize_audio_metadata: bool,
     pub reorder_audio: Sourced<bool>,
     pub video: Sourced<VideoPreference>,
     pub audio_order: Sourced<Vec<Tag>>,

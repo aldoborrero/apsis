@@ -25,7 +25,7 @@ const TRACK_NUMBER: u32 = 0xd7;
 
 /// `None` means no such child in this `TrackEntry`. No defaults, precedence,
 /// normalization, role inference or tool projections have been applied.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PhysicalTrack {
     pub enabled: Option<bool>,
     pub default: Option<bool>,
@@ -40,6 +40,9 @@ pub struct PhysicalTrack {
     /// True only for a physically present `Language` with zero payload bytes,
     /// not an omitted field or a nonempty payload of NUL padding.
     pub language_empty_element: bool,
+    /// At least one of `Name`, `Language` or `LanguageBCP47` has trailing NUL bytes.
+    /// Its decoded spelling is not evidence for a byte-literal normalization.
+    pub text_padded: bool,
     pub language_bcp47: Option<String>,
     pub name: Option<String>,
 }
@@ -115,7 +118,7 @@ fn tracks_element(segment: View<'_>) -> Result<Elem<'_>> {
 }
 
 /// Exact Matroska addressing, independent of probe IDs and stream order.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PhysicalEntry {
     pub number: u64,
     pub track_type: u64,
@@ -123,8 +126,10 @@ pub struct PhysicalEntry {
 }
 
 /// The identity and complete UID set travel together from the bracketed FD read.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrackObservation {
+    /// Original `TrackEntry` sequence. Not an identity mapping or sorted UID list.
+    pub(crate) order: Vec<TrackUid>,
     pub(crate) source: SourceIdentity,
     pub(crate) entries: BTreeMap<TrackUid, PhysicalEntry>,
 }
@@ -155,12 +160,19 @@ fn track(entry: View<'_>) -> Result<(TrackUid, PhysicalEntry)> {
             0x55ad => out.text_descriptions = flag(e.data)?,
             0x55ae => out.original = flag(e.data)?,
             0x55af => out.commentary = flag(e.data)?,
-            ISO => {
-                out.language_empty_element = e.data.len() == 0;
-                out.language = Some(text(e.data, true)?);
+            ISO | IETF | NAME => {
+                let value = text(e.data, e.id != NAME)?;
+                out.text_padded |= value.len() != e.data.len();
+                let slot = match e.id {
+                    ISO => {
+                        out.language_empty_element = e.data.len() == 0;
+                        &mut out.language
+                    }
+                    IETF => &mut out.language_bcp47,
+                    _ => &mut out.name,
+                };
+                *slot = Some(value);
             }
-            IETF => out.language_bcp47 = Some(text(e.data, true)?),
-            NAME => out.name = Some(text(e.data, false)?),
             // Known opaque TrackEntry singleton children (Matroska schema).
             0x6de7 | 0x6df8 | 0x0023_e383 | 0x0023_4e7a | 0x0023_314f | 0x537f | 0x55ee | 0x86
             | 0x63a2 | 0x0025_8688 | 0x7446 | 0x003a_9697 | 0xaa | 0x56aa | 0x56bb | 0xe0
@@ -197,6 +209,7 @@ pub fn read_observation(file: &File, source: &SourceIdentity) -> Result<TrackObs
     check_header(&header)?;
     let tracks = tracks_element(segment.data)?;
     let mut numbers = BTreeSet::new();
+    let mut order = Vec::new();
     let mut out = BTreeMap::new();
     for e in elements(tracks.data)? {
         match e.id {
@@ -212,6 +225,7 @@ pub fn read_observation(file: &File, source: &SourceIdentity) -> Result<TrackObs
         if !numbers.insert(entry.number) || out.insert(uid, entry).is_some() {
             return Err(UnsupportedLayout);
         }
+        order.push(uid);
     }
     if out.is_empty() {
         return Err(UnsupportedLayout);
@@ -220,6 +234,7 @@ pub fn read_observation(file: &File, source: &SourceIdentity) -> Result<TrackObs
     Ok(TrackObservation {
         source: source.clone(),
         entries: out,
+        order,
     })
 }
 

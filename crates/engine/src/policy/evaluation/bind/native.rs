@@ -1,14 +1,17 @@
 //! Adapt M3's already interpreted declarations to the existing policy binder.
 //! No additional language, title, role or stream classifier lives here.
+mod replay;
 use super::{
     BTreeMap, BTreeSet, Bindings, BlockCode, BoundFacts, Capture, EvidenceState, Inventory,
     LanguageReport, NativeChecks, Readings, TrackKind, TrackLanguage, bind_inventory, inventory,
     probe_tags,
 };
+use crate::media::execution::AudioSlice;
 use crate::media::{
     languages::projection::{self, BindingError},
     validation::physical::TrackObservation,
 };
+pub(super) use replay::Replay;
 
 /// Bind one native observation and the *same* two checked captures. Never
 /// retry on capture-only facts when the finite reader or exact join fails.
@@ -17,11 +20,73 @@ pub fn bind_observation(
     ff: Capture<'_>,
     obs: &TrackObservation,
 ) -> Result<BoundFacts, BlockCode> {
+    bind_for_policy(mkv, ff, obs, true)
+}
+
+/// Only an actual planning consumer needs the bounded counterfactual inputs.
+/// The hypothetical pass itself never keeps inputs for a third evaluation.
+pub(crate) fn bind_for_policy(
+    mkv: Capture<'_>,
+    ff: Capture<'_>,
+    obs: &TrackObservation,
+    prepare_replay: bool,
+) -> Result<BoundFacts, BlockCode> {
     if mkv.source != &obs.source {
         return Err(BlockCode::SourceMismatch);
     }
     let inv = inventory(mkv, ff)?;
-    bind_inventory(&inv, |inv, view| readings(inv, view, obs))
+    let mut facts = bind_inventory(&inv, |inv, view| readings(inv, view, obs))?;
+    if let AudioSlice::Bound(uid, declarations) = &facts.planning.joint_audio {
+        // Identities have already been joined by UID, number and kind. Only now
+        // compare the physical sequence with MKV order and increasing FF indices.
+        if inv.streams.len() != obs.order.len()
+            || obs.order != facts.planning.all
+            || !obs
+                .order
+                .windows(2)
+                .all(|pair| facts.rows[&pair[0]].index < facts.rows[&pair[1]].index)
+        {
+            facts.planning.joint_audio = AudioSlice::Unverified;
+        } else if prepare_replay
+            && !declarations.pair_complete
+            && (1..=crate::media::execution::MAX_TRIAL_BYTES).contains(&obs.source.size)
+        {
+            facts.replay = Some(Replay::new(mkv, ff, obs, *uid, facts.rows[uid].index));
+        }
+    }
+    Ok(facts)
+}
+
+/// The decoded spelling alone can hide physical padding. Require the exact
+/// bibliographic member, never a default, alias or a probe-derived region.
+fn declarations(
+    row: &projection::ProjectedTrack<'_>,
+) -> Option<crate::media::execution::AudioDeclarations> {
+    let e = &row.evidence;
+    let fields = &row.physical.fields;
+    let (iso, bcp47) = row.corroboration.language_pair.as_ref()?;
+    (!fields.text_padded
+        && e.state == EvidenceState::Consistent
+        && e.region.is_none()
+        && e.title_regions.is_empty()
+        && e.title_roles.is_empty()
+        && e.flag_roles.is_empty()
+        && !bcp47.contains('-')
+        && fields.language.as_deref() == Some(*iso)
+        && fields
+            .language_bcp47
+            .as_ref()
+            .is_none_or(|tag| tag == bcp47)
+        && fields
+            .name
+            .as_ref()
+            .is_none_or(|n| !n.is_empty() && n.trim() == n && row.corroboration.name))
+    .then(|| crate::media::execution::AudioDeclarations {
+        iso,
+        bcp47: bcp47.clone(),
+        name: fields.name.clone(),
+        pair_complete: fields.language_bcp47.is_some(),
+    })
 }
 
 fn readings(
@@ -42,9 +107,9 @@ fn readings(
     let mut negated = BTreeSet::new();
     let mut native = BTreeMap::new();
     for (uid, (projected, notes)) in projected_rows {
-        let e = projected.evidence;
+        let e = &projected.evidence;
         let fields = &projected.physical.fields;
-        let agreement = projected.corroboration;
+        let agreement = &projected.corroboration;
         if e.reasons.contains("unverified_track_number") {
             return Err(BlockCode::IncompleteJoin);
         }
@@ -80,6 +145,12 @@ fn readings(
         native.insert(
             uid,
             NativeChecks {
+                consistent: e.state == EvidenceState::Consistent,
+                declarations: if s.kind == TrackKind::Audio && ordinary_candidate {
+                    declarations(&projected)
+                } else {
+                    None
+                },
                 original: fields
                     .original
                     .filter(|_| e.state == EvidenceState::Consistent),
@@ -97,6 +168,7 @@ fn readings(
         // A generic corroborated base can participate in coverage/ranking.
         // The region caution remains in state/reasons and vetoes title rendering.
         let supported = agreement.language_pair.is_some() || notes.bare_language;
+        let e = projected.evidence;
         let state = if !supported && e.state == EvidenceState::Consistent {
             EvidenceState::Uncertain
         } else {

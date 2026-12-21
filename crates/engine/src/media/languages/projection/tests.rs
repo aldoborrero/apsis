@@ -22,6 +22,7 @@ fn observation(p: PhysicalTrack) -> TrackObservation {
             ctime_ns: 5,
         },
         entries: BTreeMap::from([(uid(u64::MAX), entry(p))]),
+        order: vec![uid(u64::MAX)],
     }
 }
 fn meta(v: Value) -> Metadata {

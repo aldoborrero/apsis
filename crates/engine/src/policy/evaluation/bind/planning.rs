@@ -78,7 +78,29 @@ pub(super) fn project(
                     .and_then(Value::as_array)
                     .is_some_and(|v| !v.is_empty())
             });
+    // This first coverage slice cannot contain a duplicate language group or
+    // unresolved/special subtitle. Do not select one audio out of a larger set.
+    let joint_audio = match audio.as_slice() {
+        [uid]
+            if all.len() == videos.len() + 1
+                && native.len() == all.len()
+                && native.values().all(|c| c.consistent)
+                && matches!(rows[uid].gate, Gate::Eligible | Gate::CompareOnly) =>
+        {
+            native[uid]
+                .declarations
+                .as_ref()
+                .filter(|d| d.name.is_some() || names[uid].is_empty())
+                .map(|d| (*uid, d.clone()))
+        }
+        _ => None,
+    };
     Ok(PlanEvidence {
+        joint_audio: match joint_audio {
+            Some((uid, d)) => crate::media::execution::AudioSlice::Bound(uid, d),
+            None if native.is_empty() => crate::media::execution::AudioSlice::CaptureOnly,
+            None => crate::media::execution::AudioSlice::Unverified,
+        },
         identity: inv.source.clone(),
         all,
         audio,

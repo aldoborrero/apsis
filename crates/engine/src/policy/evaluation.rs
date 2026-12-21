@@ -4,6 +4,8 @@ mod bind;
 mod decide;
 mod preferences;
 #[cfg(unix)]
+pub(crate) use bind::bind_for_policy;
+#[cfg(unix)]
 pub use bind::bind_observation;
 pub(crate) use bind::source_id;
 pub use bind::{BoundFacts, bind_facts};
@@ -104,7 +106,7 @@ impl CompiledPolicy {
         obs: &crate::media::validation::physical::TrackObservation,
     ) -> Result<Evaluation, UnknownLibrary> {
         let p = self.resolve(id)?;
-        self.evaluate_binding(id, p, mkv, ff, bind_observation(mkv, ff, obs))
+        self.evaluate_binding(id, p, mkv, ff, bind_for_policy(mkv, ff, obs, false))
     }
     fn evaluate_binding(
         &self,
@@ -130,9 +132,32 @@ impl CompiledPolicy {
         id: &LibraryId,
         facts: &BoundFacts,
     ) -> Result<Evaluation, UnknownLibrary> {
+        self.evaluate_after(id, facts, Cost::default())
+    }
+    pub(crate) fn evaluate_after(
+        &self,
+        id: &LibraryId,
+        facts: &BoundFacts,
+        spent: Cost,
+    ) -> Result<Evaluation, UnknownLibrary> {
         let profile = self.resolve(id)?;
         let mut log = DecisionLog::default();
-        let result = decide::evaluate(self, profile, &self.doc.libraries()[id], facts, &mut log);
+        let result = if profile.normalize_audio_metadata
+            && matches!(
+                facts.planning.joint_audio,
+                crate::media::execution::AudioSlice::CaptureOnly
+            ) {
+            Err(BlockCode::InvalidProjection)
+        } else {
+            decide::evaluate(
+                self,
+                profile,
+                &self.doc.libraries()[id],
+                facts,
+                spent,
+                &mut log,
+            )
+        };
         Ok(self
             .header(id, profile, Some(&facts.source))
             .finish(result, log))
@@ -182,6 +207,7 @@ pub struct Advisory {
     /// Typed evaluator cautions; consumers never need to interpret explain rows.
     pub reviews: BTreeSet<Review>,
     pub titles: BTreeMap<TrackUid, String>,
+    pub(crate) satisfied_titles: BTreeSet<TrackUid>,
     pub prefer_preserve: BTreeSet<TrackUid>,
     pub audio_ranking: Vec<TrackUid>,
     pub subtitle_ranking: Vec<TrackUid>,

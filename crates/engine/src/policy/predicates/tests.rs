@@ -49,6 +49,50 @@ fn rule(id: &str, scope: Scope, when: &str) -> String {
 }
 
 #[test]
+fn hypothetical_pass_has_only_the_remaining_request_budget() {
+    let rules = CompiledPredicates::compile(&document(
+        &["a"],
+        &rule("a", Scope::Audio, "audio.codec == 'aac'"),
+    ))
+    .unwrap();
+    let eval = |cost| rules.evaluate_after(&profile(), Fact::Known("matroska"), &[audio(1)], cost);
+    let first = eval(Cost::default()).unwrap().cost;
+    let second = eval(first).unwrap();
+    assert_eq!(second.cost.evaluations, first.evaluations * 2);
+    assert_eq!(second.cost.node_visits, first.node_visits * 2);
+    assert_eq!(second.cost.fact_bytes, first.fact_bytes * 2);
+    assert_eq!(second.rows.len(), 1);
+    for (prior, limit) in [
+        (
+            Cost {
+                evaluations: MAX_EVALUATIONS,
+                ..first
+            },
+            Limit::Evaluations,
+        ),
+        (
+            Cost {
+                node_visits: MAX_NODE_VISITS,
+                ..first
+            },
+            Limit::NodeVisits,
+        ),
+        (
+            Cost {
+                fact_bytes: MAX_FACT_BYTES,
+                ..first
+            },
+            Limit::FactBytes,
+        ),
+    ] {
+        assert_eq!(
+            eval(prior).unwrap_err(),
+            EvaluationError::LimitExceeded(limit)
+        );
+    }
+}
+
+#[test]
 fn admitted_ast_metadata_and_equality_have_no_parser_ids() {
     let a = compile(Scope::Audio, "audio.codec == 'aac' && audio.channels == 2").unwrap();
     let b = compile(

@@ -116,6 +116,7 @@ pub(super) fn evaluate(
     p: &ResolvedProfile,
     id: &ProfileId,
     facts: &BoundFacts,
+    spent: cel::Cost,
     trace: &mut DecisionLog,
 ) -> Result<Advisory, BlockCode> {
     let tracks: Vec<_> = facts
@@ -128,7 +129,7 @@ pub(super) fn evaluate(
         .collect();
     let report = policy
         .predicates
-        .evaluate(id, facts.container, &tracks)
+        .evaluate_after(id, facts.container, &tracks, spent)
         .map_err(|e| match e {
             cel::EvaluationError::LimitExceeded(l) => BlockCode::LimitExceeded(l),
             cel::EvaluationError::Execution => BlockCode::PredicateError,
@@ -141,7 +142,14 @@ pub(super) fn evaluate(
     let mut out = Advisory::default();
     preferences::project(p, facts, &mut out, trace, &veto);
     let batch = prepare(p, facts, selected, &groups, veto, &mut out, trace);
-    render(policy, facts, &batch, &mut out, trace)?;
+    render(
+        policy,
+        facts,
+        &batch,
+        p.normalize_audio_metadata,
+        &mut out,
+        trace,
+    )?;
     Ok(out)
 }
 
@@ -430,6 +438,7 @@ fn render(
     policy: &CompiledPolicy,
     facts: &BoundFacts,
     batch: &Batch<'_>,
+    literal: bool,
     out: &mut Advisory,
     trace: &mut DecisionLog,
 ) -> Result<(), BlockCode> {
@@ -443,11 +452,14 @@ fn render(
         .collect::<Vec<_>>();
     for (uid, decision) in policy
         .templates
-        .propose_titles(&batch.requests, &incumbents)
+        .propose_with_equality(&batch.requests, &incumbents, literal)
         .map_err(|_| BlockCode::InvalidProjection)?
     {
         let (res, reason) = match decision {
-            TitleDecision::Unchanged => ("unchanged", "no_drift"),
+            TitleDecision::Unchanged => {
+                out.satisfied_titles.insert(uid);
+                ("unchanged", "no_drift")
+            }
             TitleDecision::Proposed(title) => {
                 out.titles.insert(uid, title);
                 ("selected", "observed_format")

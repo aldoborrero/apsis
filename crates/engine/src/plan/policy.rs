@@ -2,11 +2,15 @@
 //! stream selectors, encoder settings, permissions, or conversion to `FilePlan`.
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::policy::predicates::Cost;
 use serde::Serialize;
 
 use crate::{
     config::VideoCodec,
-    media::model::{Capture, SourceIdentity, TrackUid},
+    media::{
+        execution::{AudioSlice, JointIntent},
+        model::{Capture, SourceIdentity, TrackUid},
+    },
     policy::{
         self, Advisory, BlockCode, BoundFacts, CompiledPolicy, InputVideoCodec, LibraryId,
         ResolvedProfile, Review, UnknownLibrary, VideoPreference, predicates::Scope,
@@ -21,6 +25,7 @@ pub(crate) struct VideoEvidence {
 pub(crate) struct PlanEvidence {
     pub identity: SourceIdentity,
     pub all: Vec<TrackUid>,
+    pub joint_audio: AudioSlice,
     pub extra_sections: bool,
     pub audio: Vec<TrackUid>,
     pub order_verified: bool,
@@ -36,6 +41,7 @@ pub struct DesiredState {
     pub source: SourceIdentity,
     pub retain_tracks: Vec<TrackUid>,
     pub titles: BTreeMap<TrackUid, String>,
+    pub(crate) joint_audio: Option<JointIntent>,
     pub audio_order: Option<Vec<TrackUid>>,
     pub video: Option<(TrackUid, VideoCodec)>,
 }
@@ -118,7 +124,13 @@ impl CompiledPolicy {
         obs: &crate::media::validation::physical::TrackObservation,
     ) -> Result<PolicyPlan, UnknownLibrary> {
         let p = self.resolve(id)?;
-        self.plan_binding(id, p, mkv, ff, policy::bind_observation(mkv, ff, obs))
+        self.plan_binding(
+            id,
+            p,
+            mkv,
+            ff,
+            policy::bind_for_policy(mkv, ff, obs, p.normalize_audio_metadata),
+        )
     }
     fn plan_binding(
         &self,
@@ -143,11 +155,55 @@ impl CompiledPolicy {
         id: &LibraryId,
         facts: &BoundFacts,
     ) -> Result<PolicyPlan, UnknownLibrary> {
+        self.plan_once(id, facts, Cost::default(), |intent, spent| {
+            self.fixed_point(id, facts, intent, spent)
+        })
+    }
+
+    /// At most one counterfactual per file (one UID in this profile). A second
+    /// pending intent, even for the same UID, is not a fixed point.
+    #[cfg(unix)]
+    fn fixed_point(
+        &self,
+        id: &LibraryId,
+        before: &BoundFacts,
+        intent: &JointIntent,
+        spent: Cost,
+    ) -> bool {
+        let Some(after) = before.counterfactual(intent.target()) else {
+            return false;
+        };
+        self.plan_once(id, &after, spent, |_, _| false)
+            .is_ok_and(|plan| {
+                plan.report().status == Status::Assessed
+                    && plan.report().operation == Some(Operation::Noop)
+                    && plan.desired().is_some_and(|d| {
+                        d.source == before.planning.identity
+                            && d.retain_tracks == before.planning.all
+                    })
+            })
+    }
+    #[cfg(not(unix))]
+    fn fixed_point(&self, _: &LibraryId, _: &BoundFacts, _: &JointIntent, _: Cost) -> bool {
+        false
+    }
+
+    fn plan_once(
+        &self,
+        id: &LibraryId,
+        facts: &BoundFacts,
+        spent: Cost,
+        stable: impl FnOnce(&JointIntent, Cost) -> bool,
+    ) -> Result<PolicyPlan, UnknownLibrary> {
         let p = self.resolve(id)?;
         let report = self.plan_header(id, p, Some(facts.source.clone()));
-        Ok(match self.evaluate(id, facts)?.into_decision() {
+        let evaluation = self.evaluate_after(id, facts, spent)?;
+        let cost = evaluation.explanation().cost;
+        Ok(match evaluation.into_decision() {
             Err(e) => report.blocked(e),
-            Ok(a) => report.resolve(p, a, &facts.planning),
+            Ok(a) => report.resolve(p, a, &facts.planning, |intent| {
+                cost.is_some_and(|c| stable(intent, c))
+            }),
         })
     }
     fn plan_header(
@@ -196,15 +252,60 @@ impl PlanReport {
             desired: None,
         }
     }
-    fn resolve(mut self, p: &ResolvedProfile, a: Advisory, obs: &PlanEvidence) -> PolicyPlan {
+    fn joint_intent(
+        &mut self,
+        a: &mut Advisory,
+        obs: &PlanEvidence,
+        stable: impl FnOnce(&JointIntent) -> bool,
+    ) -> Option<JointIntent> {
+        match JointIntent::from_observation(obs, a) {
+            Ok(Some(intent)) if a.reviews.is_empty() && !stable(&intent) => {
+                a.titles.remove(&intent.uid()); // do not offer its name as an alternative
+                self.reviews.insert(note(
+                    Scope::Audio,
+                    Some(intent.uid()),
+                    "audio_metadata",
+                    "joint_target_not_stable",
+                ));
+                None
+            }
+            Ok(intent) => intent,
+            Err(reason) => {
+                self.reviews
+                    .insert(note(Scope::File, None, "audio_metadata", reason));
+                None
+            }
+        }
+    }
+    fn resolve(
+        mut self,
+        p: &ResolvedProfile,
+        mut a: Advisory,
+        obs: &PlanEvidence,
+        stable: impl FnOnce(&JointIntent) -> bool,
+    ) -> PolicyPlan {
         // B's per-UID title decisions have already passed batch collision and veto
         // checks. A file-wide physical transformation gets a stricter review gate.
-        let veto = !a.reviews.is_empty();
-        self.reviews = a.reviews;
+        let joint_audio = if p.normalize_audio_metadata {
+            self.joint_intent(&mut a, obs, stable)
+        } else {
+            None
+        };
+        if let Some(intent) = &joint_audio {
+            self.reasons.insert(note(
+                Scope::Audio,
+                Some(intent.uid()),
+                "language_pair",
+                "observed_bcp47_absence",
+            ));
+        }
+        self.reviews.extend(a.reviews);
+        let veto = !self.reviews.is_empty();
         let mut d = DesiredState {
             source: obs.identity.clone(),
             retain_tracks: obs.all.clone(),
             titles: a.titles,
+            joint_audio,
             audio_order: None,
             video: None,
         };

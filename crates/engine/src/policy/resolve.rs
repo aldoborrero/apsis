@@ -147,6 +147,7 @@ fn overlay(
     doc: &Document,
 ) -> Result<(), StructureError> {
     let at = |field: &str| format!("profiles.{}.{field}", id.as_str());
+    p.normalize_audio_metadata = d.normalize_audio_metadata;
     replace_list(
         &mut p.audio_order,
         d.audio_order.as_ref(),

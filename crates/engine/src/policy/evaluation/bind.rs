@@ -4,6 +4,8 @@
 mod native;
 mod planning;
 #[cfg(unix)]
+pub(crate) use native::bind_for_policy;
+#[cfg(unix)]
 pub use native::bind_observation;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,6 +32,8 @@ use crate::policy::{
 };
 
 pub struct BoundFacts {
+    #[cfg(unix)]
+    replay: Option<native::Replay>,
     pub(crate) planning: crate::plan::policy::PlanEvidence,
     pub(crate) source: String,
     pub(super) container: Fact<&'static str>,
@@ -434,6 +438,8 @@ struct Readings {
 }
 
 struct NativeChecks {
+    consistent: bool,
+    declarations: Option<crate::media::execution::AudioDeclarations>,
     original: Option<bool>,
     protections_observed: bool,
     ordinary_candidate: bool,
@@ -535,6 +541,8 @@ fn bind_inventory(
         Fact::Missing
     };
     Ok(BoundFacts {
+        #[cfg(unix)]
+        replay: None,
         planning: planning::project(inv, &view, &rows, &names, &native)?,
         source: source_id(&inv.source),
         container,

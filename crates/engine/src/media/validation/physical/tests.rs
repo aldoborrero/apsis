@@ -1,3 +1,5 @@
+mod normalization;
+
 use std::io::{Seek, SeekFrom};
 
 use super::super::ebml::{HEADER, SEGMENT};
