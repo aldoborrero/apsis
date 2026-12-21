@@ -4,104 +4,17 @@
 //! block/lacing/timestamp bytes, codec config, HDR/DV payloads, trees, targets,
 //! and attachment bytes cannot change unnoticed. Not a general Matroska parser.
 
-mod range;
 #[cfg(test)]
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 
-use range::{Buffers, View};
-
-use super::super::model::{Track, TrackUid};
+use super::super::model::Track;
+use super::ebml::*;
+use super::range::{Buffers, View};
 use super::{Edits, NotProven, Result};
 use NotProven::{ContentDifference, UnsupportedLayout};
-
-const HEADER: u32 = 0x1a45_dfa3;
-const SEGMENT: u32 = 0x1853_8067;
-const INFO: u32 = 0x1549_a966;
-const CLUSTER: u32 = 0x1f43_b675;
-const TRACKS: u32 = 0x1654_ae6b;
-const SEEK_HEAD: u32 = 0x114d_9b74;
-const VOID: u32 = 0xec;
-const CRC: u32 = 0xbf;
-const UID: u32 = 0x73c5;
-const NAME: u32 = 0x536e;
-const ISO: u32 = 0x0022_b59c;
-const IETF: u32 = 0x0022_b59d;
-
-#[derive(Clone, Copy)]
-struct Elem<'a> {
-    pos: usize, // relative to start of parent's payload
-    id: u32,
-    raw: View<'a>,
-    data: View<'a>,
-}
-
-fn integer(bytes: &[u8]) -> Result<u64> {
-    if !(1..=8).contains(&bytes.len()) {
-        return Err(UnsupportedLayout);
-    }
-    Ok(bytes.iter().fold(0, |v, b| (v << 8) | u64::from(*b)))
-}
-
-fn vint(input: &mut &[u8], id: bool) -> Result<u64> {
-    let n = 1 + input.first().ok_or(UnsupportedLayout)?.leading_zeros() as usize;
-    if n > if id { 4 } else { 8 } {
-        return Err(UnsupportedLayout);
-    }
-    let (head, rest) = input.split_at_checked(n).ok_or(UnsupportedLayout)?;
-    *input = rest;
-    let raw = integer(head)?;
-    let mask = (1_u64 << (7 * n)) - 1;
-    if !id && raw & mask == mask {
-        return Err(UnsupportedLayout);
-    } // no unknown sizes
-    Ok(if id { raw } else { raw & mask })
-}
-
-fn uint(data: View<'_>) -> Result<u64> {
-    if data.len() > 8 {
-        return Err(UnsupportedLayout);
-    }
-    integer(data.peek(&mut [0; 8])?)
-}
-
-fn elements(data: View<'_>) -> Result<Vec<Elem<'_>>> {
-    let mut rest = data;
-    let mut out = Vec::new();
-    while rest.len() != 0 {
-        if out.len() == 4096 {
-            return Err(NotProven::Limit);
-        }
-        // At most a 4-byte ID and an 8-byte finite size. Each split is
-        // checked against *this parent*, not just against the file size.
-        let mut buf = [0; 12];
-        let header = rest.peek(&mut buf)?;
-        let mut cursor = header;
-        let id = u32::try_from(vint(&mut cursor, true)?).map_err(|_| UnsupportedLayout)?;
-        let len = usize::try_from(vint(&mut cursor, false)?).map_err(|_| UnsupportedLayout)?;
-        let (_, after_header) = rest.split(header.len() - cursor.len())?;
-        let (payload, tail) = after_header.split(len)?;
-        out.push(Elem {
-            pos: data.len() - rest.len(),
-            id,
-            raw: rest.split(rest.len() - tail.len())?.0,
-            data: payload,
-        });
-        rest = tail;
-    }
-    Ok(out)
-}
-
-fn one<'a>(elems: &[Elem<'a>], id: u32) -> Result<Elem<'a>> {
-    let mut matches = elems.iter().filter(|e| e.id == id);
-    let elem = matches.next().ok_or(UnsupportedLayout)?;
-    if matches.next().is_some() {
-        return Err(UnsupportedLayout);
-    }
-    Ok(*elem)
-}
 
 struct Layout<'a> {
     // The full EBML header and the Segment ID/size encoding cannot change.
@@ -123,16 +36,10 @@ fn seeks(elems: &[Elem<'_>]) -> Result<BTreeMap<u32, usize>> {
         if pair.len() != 2 {
             return Err(UnsupportedLayout);
         }
-        let target = one(&pair, 0x53ab)?.data;
-        if target.len() > 4 {
-            return Err(UnsupportedLayout);
-        }
-        let mut buf = [0; 4];
-        let mut raw = target.peek(&mut buf)?;
-        let id = u32::try_from(vint(&mut raw, true)?).map_err(|_| UnsupportedLayout)?;
+        let id = element_id(one(&pair, 0x53ab)?.data)?;
         let pos =
             usize::try_from(uint(one(&pair, 0x53ac)?.data)?).map_err(|_| UnsupportedLayout)?;
-        if !raw.is_empty() || matches!(id, SEEK_HEAD | VOID) || positions.get(&pos) != Some(&id) {
+        if matches!(id, SEEK_HEAD | VOID) || positions.get(&pos) != Some(&id) {
             return Err(UnsupportedLayout);
         }
         // Tracks is unique and may relocate. Every other target must retain
@@ -153,16 +60,7 @@ fn seeks(elems: &[Elem<'_>]) -> Result<BTreeMap<u32, usize>> {
 }
 
 fn layout<'a>(bytes: View<'a>, io: &mut Buffers) -> Result<Layout<'a>> {
-    let roots = elements(bytes)?;
-    let [header, segment] = roots.as_slice() else {
-        return Err(UnsupportedLayout);
-    };
-    if header.id != HEADER
-        || segment.id != SEGMENT
-        || !io.matches(one(&elements(header.data)?, 0x4282)?.data, b"matroska")?
-    {
-        return Err(UnsupportedLayout);
-    }
+    let (_, segment) = document(bytes)?;
     let elems = elements(segment.data)?;
     let tracks = one(&elems, TRACKS)?;
     let entries = elements(tracks.data)?;
@@ -174,7 +72,7 @@ fn layout<'a>(bytes: View<'a>, io: &mut Buffers) -> Result<Layout<'a>> {
     if tracks.pos >= first_cluster.pos
         || one(&elems, INFO)?.pos >= first_cluster.pos
         || entries.is_empty()
-        || !entries.iter().all(|e| e.id == 0xae)
+        || !entries.iter().all(|e| e.id == ENTRY)
     {
         return Err(UnsupportedLayout);
     }
@@ -198,11 +96,6 @@ fn layout<'a>(bytes: View<'a>, io: &mut Buffers) -> Result<Layout<'a>> {
         entries,
         seeks,
     })
-}
-
-fn entry_uid(children: &[Elem<'_>]) -> Result<TrackUid> {
-    let uid = uint(one(children, UID)?.data)?;
-    Ok(TrackUid(uid.try_into().map_err(|_| UnsupportedLayout)?))
 }
 
 // On either side independently, each authorized slot must have exactly the

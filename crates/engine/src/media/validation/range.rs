@@ -4,7 +4,7 @@
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
-use super::{NotProven, Result, UnsupportedLayout};
+use super::{NotProven, NotProven::UnsupportedLayout, Result};
 
 pub(super) const CHUNK: usize = 16 * 1024;
 

@@ -16,6 +16,11 @@ use super::model::{
 use super::{inventory, languages, preservation};
 
 mod content;
+mod ebml;
+pub mod physical;
+mod range;
+#[cfg(test)]
+mod test_support;
 
 /// The only success is `Ok(())`; no partial result is safe to use as success.
 /// Reasons carry no paths, media text, payload, tool output or packet data.

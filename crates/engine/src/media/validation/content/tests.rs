@@ -1,35 +1,18 @@
 //! Tiny synthetic EBML envelopes. Opaque bytes need not be decodable: the
 //! verifier must not be able to discard their differences on that account.
 
-use std::fs::{DirBuilder, OpenOptions};
 use std::io::{Seek, SeekFrom};
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::os::unix::fs::FileExt;
 
-use super::super::{SizeLimit, validate, validate_copy};
+use super::super::test_support::*;
+use super::super::{SizeLimit, range, validate, validate_copy};
 use super::*;
 use crate::media::{
     execution::MetadataEdit,
     inventory,
-    model::{Capture, Manifest, Mapping, Metadata, SourceIdentity, TrackKind},
+    model::{Capture, Manifest, Mapping, Metadata, TrackKind, TrackUid},
     preservation,
 };
-
-fn id_bytes(id: u32) -> Vec<u8> {
-    id.to_be_bytes()
-        .into_iter()
-        .skip_while(|&n| n == 0)
-        .collect()
-}
-
-fn elem(id: u32, payload: &[u8]) -> Vec<u8> {
-    let mut result = id_bytes(id);
-    // Fixed two-byte finite size to keep fixture offsets deterministic.
-    result.extend_from_slice(&(u16::try_from(payload.len()).unwrap() | 0x4000).to_be_bytes());
-    result.extend_from_slice(payload);
-    result
-}
 
 fn body(name: &[u8], extra: &[u8]) -> Vec<u8> {
     let seek = |pos: u16| {
@@ -80,37 +63,6 @@ fn segment(name: &[u8], extra: &[u8]) -> Vec<u8> {
         elem(SEGMENT, &body(name, extra)),
     ]
     .concat()
-}
-
-// Use real positional I/O in every parser test; no second in-memory parser.
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "apsis-ranges-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        DirBuilder::new().mode(0o700).create(&path).unwrap();
-        Self(path)
-    }
-    fn file(&self, name: &str, data: &[u8]) -> File {
-        let file = OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .open(self.0.join(name))
-            .unwrap();
-        file.write_all_at(data, 0).unwrap();
-        file
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
-    }
 }
 
 fn prove(a: &[u8], b: &[u8]) -> Result<()> {
@@ -261,15 +213,7 @@ fn malformed_ambiguous_or_unhandled_evidence_fails_closed() {
 // here; the separate opt-in CLI/engine tests still cover actual captures.
 fn manifest(file: &File, title: &str) -> Manifest {
     use serde_json::json;
-    let m = file.metadata().unwrap();
-    let ns = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);
-    let src = SourceIdentity {
-        device: m.dev(),
-        inode: m.ino(),
-        size: m.len(),
-        mtime_ns: ns(m.mtime(), m.mtime_nsec()),
-        ctime_ns: ns(m.ctime(), m.ctime_nsec()),
-    };
+    let src = identity(file);
     let mk = json!({
         "container": {"type":"Matroska", "supported":true, "recognized":true},
         "errors":[], "warnings":[], "attachments":[], "chapters":[], "global_tags":[], "track_tags":[],

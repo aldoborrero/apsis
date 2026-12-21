@@ -1,0 +1,188 @@
+//! Physical TrackEntry observation, not an inventory, preservation proof or edit permission.
+//! Walk only finite EBML Header, Segment, Tracks and TrackEntry child envelopes.
+//! Skip the contents of Clusters, SeekHeads, codec data and all other opaque ranges.
+//! Damage *within* such ranges (including a bad checksum) is outside the observation.
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+
+use super::super::model::{SourceIdentity, TrackUid};
+use super::ebml::*;
+use super::range::View;
+use super::{NotProven, NotProven::UnsupportedLayout, Result, Side, stable};
+
+const MAX_TRACKS: usize = 256;
+const MAX_CHILDREN: usize = 256; // per TrackEntry
+const MAX_TEXT: usize = 4096; // per physical string, bytes including any EBML padding
+const MAX_FILE: u64 = 1 << 40; // logical bytes, not a budget for reading the payload
+const TRACK_NUMBER: u32 = 0xd7;
+
+/// `None` means no such child in this TrackEntry. No defaults, precedence,
+/// normalization, role inference or tool projections have been applied.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PhysicalTrack {
+    pub enabled: Option<bool>,
+    pub default: Option<bool>,
+    pub forced: Option<bool>,
+    pub lacing: Option<bool>,
+    pub hearing_impaired: Option<bool>,
+    pub visual_impaired: Option<bool>,
+    pub text_descriptions: Option<bool>,
+    pub original: Option<bool>,
+    pub commentary: Option<bool>,
+    pub language: Option<String>,
+    pub language_bcp47: Option<String>,
+    pub name: Option<String>,
+}
+
+fn text(data: View<'_>, ascii: bool) -> Result<String> {
+    if data.len() > MAX_TEXT {
+        return Err(NotProven::Limit);
+    }
+    let mut buffer = [0; MAX_TEXT];
+    let bytes = data.peek(&mut buffer)?;
+    // EBML strings permit trailing NUL padding. Do not truncate at an embedded
+    // NUL and silently discard non-padding bytes. Preserve even an empty value.
+    let end = bytes.iter().rposition(|b| *b != 0).map_or(0, |p| p + 1);
+    let value = &bytes[..end];
+    if value.contains(&0) || (ascii && !value.iter().all(|b| (0x20..=0x7e).contains(b))) {
+        return Err(UnsupportedLayout);
+    }
+    std::str::from_utf8(value)
+        .map(str::to_owned)
+        .map_err(|_| UnsupportedLayout)
+}
+
+fn flag(data: View<'_>) -> Result<Option<bool>> {
+    match uint(data)? {
+        0 => Ok(Some(false)),
+        1 => Ok(Some(true)),
+        _ => Err(UnsupportedLayout),
+    }
+}
+
+fn check_header(fields: &[Elem<'_>]) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for e in fields {
+        if e.id != VOID && !seen.insert(e.id) {
+            return Err(UnsupportedLayout);
+        }
+        match e.id {
+            VOID | 0x4282 => (), // DocType already checked by document()
+            CRC if e.data.len() == 4 && e.pos == 0 => (),
+            0x4286 | 0x42f7 if uint(e.data)? == 1 => (), // EBML version/read version
+            0x42f2 if uint(e.data)? == 4 => (),          // max ID width
+            0x42f3 if uint(e.data)? == 8 => (),          // narrower size profiles not implemented
+            0x4287 | 0x4285 if (1..=4).contains(&uint(e.data)?) => (), // DocType versions
+            _ => return Err(UnsupportedLayout),
+        }
+    }
+    Ok(())
+}
+
+fn tracks_element<'a>(segment: View<'a>) -> Result<Elem<'a>> {
+    let children = elements(segment)?;
+    let tracks = one(&children, TRACKS)?;
+    one(&children, INFO)?;
+    let mut seen = BTreeSet::new();
+    let mut heads = 0;
+    let mut cluster = false;
+    for e in children {
+        match e.id {
+            SEEK_HEAD if heads < 2 => heads += 1, // never follow untrusted indices
+            VOID => (),
+            CLUSTER => cluster = true,
+            CRC if e.pos == 0 && e.data.len() == 4 => (),
+            // Singletons: Info, Tracks, Attachments, Chapters, Cues. Tags can repeat.
+            INFO | TRACKS | 0x1941_a469 | 0x1043_a770 | 0x1c53_bb6b if seen.insert(e.id) => (),
+            0x1254_c367 => (),
+            _ => return Err(UnsupportedLayout),
+        }
+    }
+    if !cluster {
+        return Err(UnsupportedLayout);
+    }
+    Ok(tracks)
+}
+
+fn track(entry: View<'_>) -> Result<(TrackUid, u64, PhysicalTrack)> {
+    let fields = elements_with_limit(entry, MAX_CHILDREN)?;
+    let uid = entry_uid(&fields)?;
+    let number = uint(one(&fields, TRACK_NUMBER)?.data)?;
+    if number == 0 {
+        return Err(UnsupportedLayout);
+    }
+    let mut out = PhysicalTrack::default();
+    let mut seen = BTreeSet::new();
+    for e in fields {
+        match e.id {
+            // Known repeatable children not used as evidence.
+            VOID | 0x41e4 | 0x003b_4040 | 0x0026_b240 | 0x6fab | 0x6624 => continue,
+            id if !seen.insert(id) => return Err(UnsupportedLayout),
+            CRC if e.pos == 0 && e.data.len() == 4 => (),
+            UID | TRACK_NUMBER => (),
+            0xb9 => out.enabled = flag(e.data)?,
+            0x88 => out.default = flag(e.data)?,
+            0x55aa => out.forced = flag(e.data)?,
+            0x9c => out.lacing = flag(e.data)?,
+            0x55ab => out.hearing_impaired = flag(e.data)?,
+            0x55ac => out.visual_impaired = flag(e.data)?,
+            0x55ad => out.text_descriptions = flag(e.data)?,
+            0x55ae => out.original = flag(e.data)?,
+            0x55af => out.commentary = flag(e.data)?,
+            ISO => out.language = Some(text(e.data, true)?),
+            IETF => out.language_bcp47 = Some(text(e.data, true)?),
+            NAME => out.name = Some(text(e.data, false)?),
+            // Known opaque TrackEntry singleton children (Matroska schema).
+            0x83 | 0x6de7 | 0x6df8 | 0x0023_e383 | 0x0023_4e7a | 0x0023_314f | 0x537f | 0x55ee
+            | 0x86 | 0x63a2 | 0x0025_8688 | 0x7446 | 0x003a_9697 | 0xaa | 0x56aa | 0x56bb
+            | 0xe0 | 0xe1 | 0xe2 | 0xc0 | 0xc1 | 0xc6 | 0xc7 | 0xc4 | 0x6d80 => (),
+            _ => return Err(UnsupportedLayout),
+        }
+    }
+    Ok((uid, number, out))
+}
+
+/// Observe every TrackEntry by its exact unsigned UID, or return no observations.
+/// Borrow the original pinned local FD and its captured identity; no paths are
+/// opened. Positional reads do not disturb its cursor. Stat checks bracket the
+/// observation; they are not a content fingerprint or proof of media integrity.
+/// Only the finite single-document profile described by this module is supported.
+pub fn read_tracks(
+    file: &File,
+    source: &SourceIdentity,
+) -> Result<BTreeMap<TrackUid, PhysicalTrack>> {
+    stable(file, source, Side::Source)?;
+    if !(1..=MAX_FILE).contains(&source.size) {
+        return Err(NotProven::Limit);
+    }
+    let len = usize::try_from(source.size).map_err(|_| NotProven::Limit)?;
+    let (header, segment) = document(View::root((file, len)))?;
+    check_header(&header)?;
+    let tracks = tracks_element(segment.data)?;
+    let mut numbers = BTreeSet::new();
+    let mut out = BTreeMap::new();
+    for e in elements(tracks.data)? {
+        match e.id {
+            VOID => continue,
+            CRC if e.pos == 0 && e.data.len() == 4 => continue,
+            ENTRY => (),
+            _ => return Err(UnsupportedLayout),
+        }
+        if out.len() == MAX_TRACKS {
+            return Err(NotProven::Limit);
+        }
+        let (uid, number, values) = track(e.data)?;
+        if !numbers.insert(number) || out.insert(uid, values).is_some() {
+            return Err(UnsupportedLayout);
+        }
+    }
+    if out.is_empty() {
+        return Err(UnsupportedLayout);
+    }
+    stable(file, source, Side::Source)?;
+    Ok(out)
+}
