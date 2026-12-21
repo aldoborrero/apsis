@@ -98,14 +98,18 @@ def _is_video(path):
 def _cfg():
     global _CFG
     if _CFG is None:
-        _CFG = load_config(CONFIG_PATH)
+        try:
+            _CFG = load_config(CONFIG_PATH)
+        except Exception:
+            # Validation errors can include the complete input, including secrets.
+            logger.error("Invalid plugin configuration; skipping hook")
     return _CFG
 
 
 def _profile_for_path(cfg, path):
     """Pick the pyflows profile for a file by the configured library it lives
     under (longest matching ``library.path`` wins)."""
-    best = library_for_path(cfg, path)
+    best = library_for_path(cfg, path) if cfg is not None else None
     if best is None:
         return None, None
     return cfg.profiles.get(best.profile), best.profile
@@ -116,6 +120,25 @@ def _preview(cfg, profile, name, original, source, stage):
     # Shadow runs exclusively in the external sweep. Both hooks remain legacy.
     if profile.normalization.mode != "dry_run":
         return False
+    if profile.normalization.apsis_cli is not None:
+        try:
+            from _engine.apsis import Failure, inspect_media
+
+            try:
+                status, details = inspect_media(
+                    profile.normalization.apsis_cli,
+                    profile.normalization.content_class,
+                    source,
+                    original=original,
+                )
+            except Failure as exc:
+                status, details = "error", {"errors": {str(exc): 1}}
+        except Exception:
+            status, details = "error", {"errors": {"adapter_error": 1}}
+        logger.info(
+            "Apsis Media v1: %s", json.dumps({"stage": stage, "status": status, **details})
+        )
+        return True
     from _engine.inventory import OutOfScope, inventory_file
     from _engine.normalization import plan_normalization
 
@@ -154,7 +177,7 @@ def _preview(cfg, profile, name, original, source, stage):
         path=original,
         profile=name,
         config_digest=digest,
-        policy=profile.normalization.model_dump(exclude={"ugiat"}),
+        policy=profile.normalization.model_dump(exclude={"ugiat", "apsis_cli"}),
         video=profile.video.model_dump(),
     )
     logger.info(

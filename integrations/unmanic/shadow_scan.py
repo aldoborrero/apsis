@@ -42,6 +42,16 @@ def version(cfg, ffprobe):
         tools.append(
             (binary, resolved, ugiat.identity(os.stat(resolved)) if resolved else None)
         )
+    observers = {
+        p.normalization.apsis_cli for p in cfg.profiles.values()
+        if p.normalization.mode == "shadow" and p.normalization.apsis_cli
+    }
+    for binary in sorted(observers):
+        try:
+            signature = ugiat.identity(os.stat(binary))
+        except OSError:
+            signature = None  # The observation will fail; errors are never cache hits.
+        tools.append((binary, signature))
     return digest([cfg.model_dump(mode="json"), code, tools])
 
 
@@ -117,6 +127,13 @@ def analyze(
     compare=False,
     show=False,
 ):
+    if profile.normalization.apsis_cli is not None:
+        from _engine.apsis import inspect_media
+
+        return inspect_media(
+            profile.normalization.apsis_cli, content, path, expected=source
+        )
+
     from _engine.normalization import plan_normalization
 
     # Do not change any profile held by the config loader or legacy hooks.
@@ -442,6 +459,12 @@ def main(argv=None):
             cfg = load_config(opts.config)
             if opts.limit is not None and opts.limit < 1:
                 raise ugiat.Failure("invalid_limit")
+            if opts.compare_policy and any(
+                cfg.profiles[lib.profile].normalization.mode == "shadow"
+                and cfg.profiles[lib.profile].normalization.apsis_cli
+                for lib in cfg.libraries
+            ):
+                raise ugiat.Failure("compare_policy_requires_python")
             for profile in cfg.profiles.values():
                 evidence = profile.normalization.ugiat
                 if evidence and (

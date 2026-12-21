@@ -82,6 +82,70 @@ and nested libraries assigned to other modes are excluded. The companion reads
 a fresh config each run; restart scanner and workers after changing their own
 cached mode, especially when coming from `dry_run`.
 
+### Optional observer: Rust Media v1
+
+No executable is discovered automatically. To select Rust **for one profile**,
+add `apsis_cli` to its existing normalization block, for example:
+
+```yaml
+normalization:
+  mode: dry_run
+  policy_version: v1
+  content_class: movie
+  apsis_cli: /absolute/trusted/package/bin/apsis
+```
+
+Both dry-run hooks call only `apsis inspect --media-v1 movie -- FILE` and log
+aggregate counts, not the filename or track labels. The worker must still see
+the original regular file, not a different cache copy. A CLI, source or config
+failure consumes the hook without invoking the Python preview, planner, queue
+or encoder. The plugin does not revoke previous plugins' queue flags. With
+`mode: shadow` the **external scanner alone** uses the selected observer;
+both hooks still do legacy processing. `by_subdir` works in the scanner as
+above. Omit `apsis_cli` to retain the Python reference. An explicit null or
+empty value is invalid, not a request to fall back. The option is invalid
+with `off` or `ugiat`; Python evidence, keys, predictions and deep/track
+comparisons are not part of Rust Media v1. `--compare-policy`/`--show-tracks`
+are Python-only. No YAML-to-TOML translation, `apsis plan` or extra Python
+probe is involved. The only Rust policy input is `movie`, `tv` or `anime`.
+
+Use a trusted, immutable package with pinned probes (the tested build bundles
+mkvmerge 104). On Linux with procfs and pidfds, the caller pins/checks the
+original identity and admits only the expected CLI v1 envelope, Media v1
+sources, library, UID coverage and advice states. The CLI has a minimal
+environment (`LC_ALL=C`, system `PATH`; a packaged wrapper can prefix its own
+probes). Its outer budget is 65 s, 8 MiB stdout and 64 KiB stderr; even a
+successful response with diagnostics is rejected. The supervisor runs outside
+the host's process group. If the host dies, control-pipe EOF triggers cleanup
+of the CLI group and adopted probes, including those in separate sessions.
+This assumes trusted tools; it is not a sandbox or proof about payloads.
+A clean v1 `inspect` error `media_type` with exit 5 and stable source is cached
+as `rust_out_of_scope` (e.g. WebM named `.mkv`). Other errors are retried on the
+next sweep, not inside the call. Shadow fingerprints include config/backend, adapter code
+and the selected executable's stat identity. For a mutable installation, use
+`--refresh` after changing dependencies behind an unchanged launcher.
+
+**Compare on the same small synthetic fixture set, with two fresh state
+directories.** Use two otherwise matching `mode: shadow` configs pointing at
+the same fixture directories: `python.yaml` without `apsis_cli` and `rust.yaml`
+with it. Disable Ugiat in both. From the integration directory, for example:
+
+```sh
+umask 077
+mkdir -m 700 /private/fixture-python-state /private/fixture-rust-state
+python3 -B shadow_scan.py run --config /private/python.yaml --state-dir /private/fixture-python-state --limit 5
+python3 -B shadow_scan.py run --config /private/rust.yaml --state-dir /private/fixture-rust-state --limit 5
+```
+
+Check `seen`, `attempted`, `skipped`, errors and library coverage first. `last_known`
+includes cached observations; it isn't a count of this run's attempts. Python
+normalization classes (e.g. `noop`, `existing_encode`) count **files under the
+Python profile**. Rust `rust_blocked` and `rust_advisory` count **observations
+of files**. `rust_advice_tracks` counts **track UIDs** by advice, including
+`keep` with or without suggested metadata edits. None is equivalent to a
+Python plan, proof of preservation, authorization to remove a track, or an
+instruction to enqueue. Do not sum or subtract these different populations.
+
 ### Run and monitor on Linux
 
 Use Python 3.12 with Pydantic v2 and PyYAML (the plugin's adjacent

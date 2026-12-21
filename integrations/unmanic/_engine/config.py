@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Literal, Union
 
 import yaml  # type: ignore[import-untyped]
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_serializer, model_validator
 
 ConfigValue = Union[
     str, dict[str, "ConfigValue"], list["ConfigValue"], int, float, bool, None
@@ -112,9 +112,19 @@ class NormalizationConfig(BaseModel, extra="forbid", strict=True):
     content_class: Literal["movie", "tv", "anime", "by_subdir"] | None = None
     policy_version: Literal["v1"] | None = None
     ugiat: UgiatEvidenceConfig | None = None
+    # An explicit trusted executable selects the read-only Rust observer.
+    apsis_cli: str | None = None
 
     @model_validator(mode="after")
     def _require_policy(self) -> "NormalizationConfig":
+        if "apsis_cli" in self.model_fields_set:
+            if self.apsis_cli is None:
+                raise ValueError("omit apsis_cli or supply an absolute executable path")
+            path = Path(self.apsis_cli)
+            if path.anchor != "/" or ".." in path.parts or path == Path("/"):
+                raise ValueError("apsis_cli requires an absolute executable path")
+            if self.mode == "off" or self.ugiat is not None:
+                raise ValueError("apsis_cli requires dry_run or shadow without Ugiat")
         if self.ugiat and self.mode == "off":
             raise ValueError("Ugiat evidence requires dry_run or shadow")
         if self.content_class == "by_subdir" and self.mode != "shadow":
@@ -122,6 +132,13 @@ class NormalizationConfig(BaseModel, extra="forbid", strict=True):
         if self.mode != "off" and not (self.content_class and self.policy_version):
             raise ValueError(f"{self.mode} requires content_class and policy_version")
         return self
+
+    @model_serializer(mode="wrap")
+    def _omit_unselected_cli(self, serialize):
+        data = serialize(self)
+        if self.apsis_cli is None:
+            data.pop("apsis_cli", None)  # Round-trip absence, never synthesize YAML null.
+        return data
 
 
 class ProfileConfig(BaseModel):

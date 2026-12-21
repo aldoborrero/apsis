@@ -1,0 +1,745 @@
+"""Synthetic CPU-only contract, host-boundary and opt-in smoke tests."""
+
+import builtins
+import json
+import logging
+import os
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import yaml
+from pydantic import ValidationError
+from test_normalization import plugin, profile  # noqa: F401
+from test_shadow import config, inputs, run
+
+import shadow_scan as shadow
+from _engine import apsis
+
+
+def wire(path, content):
+    st = path.stat()
+    source = {
+        "device": str(st.st_dev),
+        "inode": str(st.st_ino),
+        "size": str(st.st_size),
+        "mtime_ns": str(st.st_mtime_ns),
+        "ctime_ns": str(st.st_ctime_ns),
+    }
+    uid = "18446744073709551615"
+    inv = {
+        "source": source,
+        "blockers": [],
+        "mkvmerge": "{}",
+        "ffprobe": "{}",
+        "tracks": [
+            {
+                "uid": uid,
+                "kind": "audio",
+                "mkvmerge_id": 3,
+                "mkvmerge": "{}",
+                "mapping": {"status": "unique", "global_index": 7, "type_index": 0},
+            }
+        ],
+        "streams": [{"global_index": 7, "kind": "audio", "ffprobe": "{}"}],
+    }
+    lang = {
+        "source": source,
+        "blockers": [],
+        "by_uid": {uid: {"state": "consistent", "reasons": []}},
+    }
+    policy = {
+        "source": source,
+        "library": content,
+        "result": {
+            "status": "advisory",
+            "by_uid": {
+                uid: {
+                    "advice": {
+                        "action": "keep",
+                        "name": "private track title",
+                        "language": None,
+                        "language_ietf": None,
+                    },
+                    "reasons": ["private reason"],
+                }
+            },
+        },
+    }
+    return {
+        "schema_version": 1,
+        "command": "inspect",
+        "ok": True,
+        "result": {
+            "input": str(path),
+            "mode": "media_v1",
+            "manifest": {"inventory": inv, "unverified": sorted(apsis._LIMITS)},
+            "languages": lang,
+            "policy": policy,
+        },
+    }
+
+
+def captured(binary, content, path):
+    return 0, json.dumps(wire(path, content)).encode()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"apsis_cli": "apsis"},
+        {"apsis_cli": "/a/../apsis"},
+        {"mode": "apply", "apsis_cli": "/apsis"},
+        {"mode": "off", "apsis_cli": "/apsis"},
+        {
+            "apsis_cli": "/apsis",
+            "ugiat": {"key_file": "/not/open/key", "cache_dir": "/not/open/cache"},
+        },
+    ],
+)
+def test_invalid_config(bad):
+    with pytest.raises(ValidationError):
+        profile(**bad)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("ok", 1),
+        ("command", "plan"),
+        ("schema_version", True),
+        ("error", {}),
+        ("result.mode", "legacy_preview"),
+        ("result.input", "/another.mkv"),
+        ("result.policy.library", "anime"),
+        ("result.manifest.inventory.source", {}),
+        ("result.languages.source.inode", 3),
+        ("result.policy.source.size", "00000"),
+        ("result.manifest.unverified", []),
+        ("result.manifest.inventory.tracks", {}),
+        ("result.manifest.inventory.streams", []),
+        ("result.manifest.inventory.blockers", [{}]),
+        (
+            "result.languages.blockers",
+            [{"code": "conflict", "field": "private title", "uid": None}],
+        ),
+        ("result.policy.result.status", "verified"),
+        ("result.policy.result.status", "blocked"),
+        ("result.languages.by_uid", {}),
+        ("result.policy.result.by_uid", {}),
+        ("result.languages.by_uid.18446744073709551615.state", "uncertain"),
+        (
+            "result.policy.result.by_uid.18446744073709551615.advice",
+            {"action": "execute"},
+        ),
+        (
+            "result.policy.result.by_uid.18446744073709551615.advice",
+            {"action": "keep"},
+        ),
+        (
+            "result.policy.result.by_uid.18446744073709551615.advice",
+            {"action": "propose_exclusion", "anchor_uid": "4"},
+        ),
+    ],
+)
+def test_broken_contract_is_not_an_observation(tmp_path, monkeypatch, field, value):
+    path = tmp_path / "private file.mkv"
+    path.touch()
+    payload = wire(path, "tv")
+    obj = payload
+    *parents, key = field.split(".")
+    for member in parents:
+        obj = obj[member]
+    obj[key] = value
+    monkeypatch.setattr(apsis, "_capture", lambda *_: (0, json.dumps(payload).encode()))
+    with pytest.raises(apsis.Failure, match="^(invalid_media_v1|source_changed)$"):
+        apsis.inspect_media("/bin/apsis", "tv", path)
+
+
+@pytest.mark.parametrize(
+    "case", ["duplicate", "alias", "absent", "duplicate_key", "blocked"]
+)
+def test_uid_binding_and_blocked(tmp_path, monkeypatch, case):
+    path = tmp_path / "file.mkv"
+    path.touch()
+    payload = wire(path, "tv")
+    result = payload["result"]
+    tracks = result["manifest"]["inventory"]["tracks"]
+    blocker = {"uid": None, "code": "invalid_identity", "field": "private text"}
+    if case == "blocked":
+        tracks[0]["uid"] = None
+        result["manifest"]["inventory"]["blockers"] = [blocker]
+        result["languages"].update(by_uid={}, blockers=[blocker])
+        result["policy"]["result"] = {"status": "blocked", "blockers": [blocker]}
+    elif case == "duplicate":
+        tracks.append(tracks[0])
+    elif case == "alias":
+        tracks[0]["uid"] = "01"
+    elif case == "absent":
+        tracks[0]["uid"] = None
+    raw = json.dumps(payload).encode()
+    if case == "duplicate_key":
+        raw = raw.replace(b'"ok": true', b'"ok": false, "ok": true')
+    monkeypatch.setattr(apsis, "_capture", lambda *_: (0, raw))
+    if case == "blocked":
+        assert apsis.inspect_media("/bin/apsis", "tv", path) == ("rust_blocked", {})
+    else:
+        with pytest.raises(apsis.Failure, match="invalid_media_v1"):
+            apsis.inspect_media("/bin/apsis", "tv", path)
+
+
+def executable(tmp, body):
+    binary = tmp / "trusted cli"
+    binary.write_text(f"#!{sys.executable}\nimport os, sys, time\n" + body)
+    binary.chmod(0o700)
+    return str(binary)
+
+
+def test_one_argv_no_environment_leak(tmp_path, monkeypatch):
+    path = tmp_path / "- private $title.mkv"
+    path.touch()
+    monkeypatch.setenv("UGIAT_KEY", "must not leak")
+    binary = executable(
+        tmp_path,
+        f"assert sys.argv[1:] == {['inspect', '--media-v1', 'tv', '--', str(path)]!r}\n"
+        "assert set(os.environ) <= {'PATH', 'LC_ALL', 'LC_CTYPE'}\n"
+        "assert not sys.stdin.buffer.read()\n"
+        f"print({captured(None, 'tv', path)[1].decode()!r})\n",
+    )
+    assert apsis.inspect_media(binary, "tv", path) == (
+        "rust_advisory",
+        {"rust_advice_tracks": {"keep": 1}},
+    )
+
+
+@pytest.mark.parametrize(
+    "body,code",
+    [
+        ("os.write(1, b'X'*1001); time.sleep(30)", "cli_limit"),
+        ("os.write(2, b'S'*101); time.sleep(30)", "cli_limit"),
+        ("os.write(2, b'private diagnostic')", "cli_diagnostic"),
+        ("sys.exit(5)", "cli_failed"),
+        ("sys.exit(0)", "cli_failed"),  # nominal success, still has orphan probe
+        ("os.write(1, b'{')", "invalid_media_v1"),
+        ("os.write(1, b'\\xff')", "invalid_media_v1"),
+        ("time.sleep(30)", "cli_timeout"),
+    ],
+)
+def test_bounded_capture_reaps_cli_and_probe(tmp_path, monkeypatch, body, code):
+    path = tmp_path / "source.mkv"
+    path.touch()
+    pids = tmp_path / "pids"
+    probe = (
+        "pid = os.fork()\nif pid == 0:\n os.setsid()\n time.sleep(30)\n sys.exit(0)\n"
+        if code in {"cli_limit", "cli_timeout", "cli_failed"}
+        else "pid = os.getpid()\n"
+    )
+    binary = executable(
+        tmp_path,
+        probe
+        + f"with open({str(pids)!r}, 'w') as f: print(os.getpid(), pid, file=f)\n"
+        + body,
+    )
+    monkeypatch.setattr(apsis, "_TIMEOUT", 1.5)
+    monkeypatch.setattr(apsis, "_STDOUT", 1000)
+    monkeypatch.setattr(apsis, "_STDERR", 100)
+    start = time.monotonic()
+    with pytest.raises(apsis.Failure, match=f"^{code}$"):
+        apsis.inspect_media(binary, "movie", path)
+    assert time.monotonic() - start < 6
+    assert all(not Path(f"/proc/{pid}").exists() for pid in pids.read_text().split())
+
+
+def test_stopping_synthetic_host_group_reaps_cli_and_detached_probe(tmp_path):
+    # No signals to the test runner or any inherited group. The launcher owns
+    # a brand-new session; its unreaped PID pins the group ID until wait().
+    src = tmp_path / "in.mkv"
+    src.touch()
+    fifo = tmp_path / "ready"
+    os.mkfifo(fifo)
+    binary = executable(
+        tmp_path,
+        "sup = os.getppid()\ncli = os.getpid()\n"
+        "if os.fork() == 0:\n os.setsid()\n"
+        f" with open({str(fifo)!r}, 'w') as f: print(sup, cli, os.getpid(), file=f)\n"
+        "time.sleep(10)\n",
+    )
+    script = "from _engine.apsis import inspect_media; import sys; inspect_media(sys.argv[1], 'tv', sys.argv[2])"
+    ready = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        with subprocess.Popen(
+            [sys.executable, "-B", "-c", script, binary, src],
+            cwd=Path(apsis.__file__).resolve().parents[1],
+            env={"PATH": os.defpath},
+            start_new_session=True,
+        ) as host:
+            try:
+                assert select.select([ready], [], [], 5)[0]
+                sup, cli, probe = map(int, os.read(ready, 128).split())
+                group = os.getpgid(host.pid)
+                assert (
+                    group == host.pid == os.getsid(host.pid) and group != os.getpgrp()
+                )
+                assert (
+                    os.getsid(sup) == sup
+                    and os.getsid(cli) == cli
+                    and os.getsid(probe) == probe
+                )
+                fd = os.pidfd_open(sup)
+                try:
+                    os.killpg(group, signal.SIGTERM)
+                    assert host.wait(timeout=5) == -signal.SIGTERM
+                    assert select.select([fd], [], [], 5)[0], (
+                        "subreaper did not exit on EOF"
+                    )
+                    assert not any(
+                        Path(f"/proc/{pid}").exists() for pid in (cli, probe)
+                    )
+                finally:
+                    os.close(fd)
+            finally:
+                host.kill()  # only this direct child, also on failed assertions
+    finally:
+        os.close(ready)
+
+
+@pytest.mark.parametrize("case", ["replacement", "modified", "alias", "worker_copy"])
+def test_stable_original(tmp_path, monkeypatch, case):
+    path = tmp_path / "source.mkv"
+    path.touch()
+    alias = tmp_path / "alias.mkv"
+    alias.symlink_to(path)
+    other = tmp_path / "copy.mkv"
+    other.touch()
+
+    def change(binary, content, resolved):
+        assert case != "worker_copy", (
+            "must reject before inspecting unrelated worker input"
+        )
+        raw = captured(binary, content, resolved)
+        if case == "replacement":
+            other.replace(path)
+        elif case == "modified":
+            path.write_bytes(b"new")
+        else:
+            alias.unlink()
+            alias.symlink_to(other)
+        return raw
+
+    monkeypatch.setattr(apsis, "_capture", change)
+    with pytest.raises(apsis.Failure, match="source_changed"):
+        apsis.inspect_media(
+            "/apsis", "tv", other if case == "worker_copy" else path, original=alias
+        )
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_dry_hooks_fail_closed_private(plugin, tmp_path, monkeypatch, caplog, fails):  # noqa: F811
+    src = tmp_path / "private file.mkv"
+    src.touch()
+    plugin._CFG.profiles["preview"] = profile(apsis_cli="/private/bin/apsis")
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(
+        apsis,
+        "_capture",
+        (lambda *_: (0, b"private diagnostic")) if fails else captured,
+    )
+    scan = {"path": str(src), "add_file_to_pending_tasks": True}
+    expected = scan.copy()
+    assert plugin.on_library_management_file_test(scan) == expected
+    worker = {
+        "file_in": str(src),
+        "original_file_path": str(src),
+        "exec_command": ["old"],
+    }
+    assert not plugin.on_worker_process(worker)["exec_command"]
+    assert len(caplog.records) == 2
+    assert (
+        caplog.text.count('"status": "' + ("error" if fails else "rust_advisory") + '"')
+        == 2
+    )
+    assert "private" not in caplog.text
+
+
+def test_shadow_hooks_still_use_only_legacy(plugin, tmp_path, monkeypatch):  # noqa: F811
+    src = str(tmp_path / "in.mkv")
+    Path(src).touch()
+    plugin._CFG.profiles["preview"] = profile(mode="shadow", apsis_cli="/never/call")
+    calls = []
+
+    def plan(*a, **k):
+        calls.append("plan")
+        return SimpleNamespace(should_skip=True)
+
+    monkeypatch.setattr(
+        apsis, "inspect_media", lambda *a, **kw: pytest.fail("Rust in shadow hook")
+    )
+    monkeypatch.setattr(plugin, "plan_file", plan)
+    monkeypatch.setattr(plugin, "probe_file", lambda *a, **k: calls.append("probe"))
+    assert plugin.on_library_management_file_test({"path": src}) == {"path": src}
+    assert plugin.on_worker_process({"file_in": src})["exec_command"] == []
+    assert calls == ["plan", "probe", "plan"]
+
+
+def test_bad_configuration_does_not_run_or_log(plugin, tmp_path, monkeypatch, caplog):  # noqa: F811
+    def broken(_):
+        raise ValueError("private config")
+
+    monkeypatch.setattr(plugin, "_CFG", None)
+    monkeypatch.setattr(plugin, "load_config", broken)
+    path = str(tmp_path / "private file.mkv")
+    assert plugin.on_library_management_file_test({"path": path}) == {"path": path}
+    assert plugin.on_worker_process({"file_in": path})["exec_command"] == []
+    assert "private" not in caplog.text
+
+
+def test_absent_and_selected_round_trip_without_synthesizing_null(tmp_path):
+    cfg = config(tmp_path)
+    for selected in (None, "/package/bin/apsis"):
+        if selected:
+            cfg.profiles["main"] = profile(mode="shadow", apsis_cli=selected)
+        for data in (cfg.model_dump(), json.loads(cfg.model_dump_json())):
+            options = data["profiles"]["main"]["normalization"]
+            assert ("apsis_cli" in options) == bool(selected)
+            restored = type(cfg).model_validate(data)
+            assert restored.profiles["main"].normalization.apsis_cli == selected
+            assert restored.model_dump() == data
+
+
+@pytest.mark.parametrize("value", ["null", "", "''", "' '", "missing_module"])
+def test_invalid_opt_in_never_falls_through(
+    plugin,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    caplog,
+    value,
+):
+    from _engine import inventory
+
+    secret = "private-config-marker"
+    binary = "/private/bin/apsis"
+    src = tmp_path / "private title.mkv"
+    src.touch()
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(
+        inventory, "inventory_file", lambda *a: pytest.fail("Python fallback")
+    )
+    if value == "missing_module":
+        plugin._CFG.profiles["preview"] = profile(apsis_cli=binary)
+        original_import = builtins.__import__
+
+        def broken(name, *args, **kwargs):
+            if name == "_engine.apsis":
+                raise ImportError(f"{binary}: {secret}")
+            return original_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", broken)
+    else:
+        data = plugin._CFG.model_dump()
+        data["hardware"]["env"]["CANARY"] = secret
+        data["profiles"]["preview"]["normalization"]["apsis_cli"] = "PLACEHOLDER"
+        cfgfile = tmp_path / "private-config.yaml"
+        cfgfile.write_text(
+            yaml.safe_dump(data).replace(
+                "apsis_cli: PLACEHOLDER", f"apsis_cli: {value}"
+            )
+        )
+        monkeypatch.setattr(plugin, "_CFG", None)
+        monkeypatch.setattr(plugin, "CONFIG_PATH", str(cfgfile))
+    assert plugin.on_library_management_file_test({"path": str(src)}) == {
+        "path": str(src)
+    }
+    assert (
+        plugin.on_worker_process({"file_in": str(src), "exec_command": ["stale"]})[
+            "exec_command"
+        ]
+        == []
+    )
+    assert len(caplog.records) == 2
+    assert all(not rec.exc_info for rec in caplog.records)
+    assert all(
+        s not in caplog.text
+        for s in (str(tmp_path), src.name, binary, secret, "Traceback")
+    )
+    assert (
+        caplog.text.count(
+            "adapter_error"
+            if value == "missing_module"
+            else "Invalid plugin configuration"
+        )
+        == 2
+    )
+
+
+def test_sweep_mixed_fingerprints_and_errors(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "media"
+    binary = tmp_path / "private cli"
+    binary.touch()
+    cfg = config(root, content="by_subdir")
+    cfg.profiles["main"] = profile("by_subdir", mode="shadow", apsis_cli=str(binary))
+    cfg.profiles["reference"] = profile("anime", mode="shadow")
+    cfg.libraries.append(
+        cfg.libraries[0].model_copy(
+            update={
+                "name": "Reference",
+                "profile": "reference",
+                "path": str(root / "movies/ref"),
+            }
+        )
+    )
+    root, state, cfgfile, args = inputs(tmp_path, cfg)
+    for name in ("movies/private.mkv", "shows/private.mkv", "movies/ref/private.mkv"):
+        media = root / name
+        media.parent.mkdir(parents=True, exist_ok=True)
+        media.touch()
+    seen = []
+
+    def capture(binpath, content, path):
+        seen.append((binpath, content))
+        return captured(binpath, content, path)
+
+    def reference(path, *args, **kwargs):
+        assert path.parent.name == "ref"
+        return {"source_identity": shadow.ugiat.identity(path.stat())}
+
+    monkeypatch.setattr(apsis, "_capture", capture)
+    monkeypatch.setattr(shadow, "inventory_file", reference)
+    from _engine import normalization
+
+    monkeypatch.setattr(
+        normalization,
+        "plan_normalization",
+        lambda *_: {
+            "classification": "noop",
+            "blockers": [],
+            "reasons": [],
+            "warnings": [],
+        },
+    )
+    result = run(args, capsys)
+    assert sorted(seen) == [(str(binary), "movie"), (str(binary), "tv")]
+    assert result["last_known"]["Reference"]["classification"] == {"noop": 1}
+    assert result["last_known"]["Main"] == {
+        "classification": {"rust_advisory": 2},
+        "rust_advice_tracks": {"keep": 2},
+    }
+    assert (
+        "private" not in json.dumps(result)
+        and b"private" not in (state / shadow.DB).read_bytes()
+    )
+    assert run(args, capsys)["progress"]["skipped"] == 3
+    binary.write_bytes(b"updated version")
+    assert run(args, capsys)["progress"]["attempted"] >= 2
+    monkeypatch.setattr(apsis, "_capture", lambda *_: (0, b"private secret"))
+    for extra in (["--refresh"], []):
+        result = run(args + extra, capsys, 1)
+        assert result["progress"]["errors"] == 2 and "private" not in json.dumps(result)
+    assert shadow.main(args + ["--compare-policy"]) == 2
+    assert "compare_policy_requires_python" in capsys.readouterr().err
+    monkeypatch.setattr(apsis, "_capture", capture)
+    assert run(args, capsys)["progress"]["attempted"] == 2
+    assert run(args, capsys)["progress"]["skipped"] == 3
+    cfg.profiles["main"] = profile("by_subdir", mode="shadow")
+    cfgfile.write_text(cfg.model_dump_json())
+    monkeypatch.setattr(
+        shadow,
+        "inventory_file",
+        lambda path, *a, **k: {"source_identity": shadow.ugiat.identity(path.stat())},
+    )
+    assert run(args, capsys)["last_known"]["Main"]["classification"] == {"noop": 2}
+
+
+def media_type_error():
+    return {
+        "schema_version": 1,
+        "command": "inspect",
+        "ok": False,
+        "error": {"code": "media_type", "message": "private diagnostic"},
+    }
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "exit_0",
+        "exit_3",
+        "schema_bool",
+        "command",
+        "ok",
+        "result",
+        "code",
+        "message",
+        "json",
+        "duplicate",
+        "no_lf",
+        "changed",
+        "stderr",
+    ],
+)
+def test_only_clean_stable_media_type_is_cacheable(tmp_path, monkeypatch, capsys, case):
+    cfg = config(tmp_path / "media")
+    binary = executable(
+        tmp_path,
+        "os.write(2, b'private stderr')\n"
+        f"print({json.dumps(media_type_error())!r})\nsys.exit(5)\n",
+    )
+    cfg.profiles["main"] = profile(mode="shadow", apsis_cli=binary)
+    root, state, _, args = inputs(tmp_path, cfg)
+    (root / "00.mkv").touch()
+    error = media_type_error()
+    rc = 0 if case == "exit_0" else 3 if case == "exit_3" else 5
+    error.update(
+        {
+            "schema_bool": {"schema_version": True},
+            "command": {"command": "plan"},
+            "ok": {"ok": 0},
+            "result": {"result": {}},
+        }.get(case, {})
+    )
+    if case == "code":
+        error["error"]["code"] = "media_timeout"
+    if case == "message":
+        error["error"]["message"] = ""
+    raw = json.dumps(error).encode() + b"\n"
+    if case == "no_lf":
+        raw = raw.rstrip()
+    if case == "json":
+        raw = b"private truncated output"
+    if case == "duplicate":
+        raw = raw.replace(b'"ok": false', b'"ok": false, "ok": false')
+
+    def capture(binary, content, path):
+        if case == "changed":
+            with path.open("ab") as f:
+                f.write(b"X")
+        return rc, raw
+
+    if case != "stderr":
+        monkeypatch.setattr(apsis, "_capture", capture)
+    for _ in range(2):
+        result = run(args + ["--limit", "1"], capsys, 1)
+        assert result["progress"]["errors"] == result["progress"]["attempted"] == 1
+        assert result["last_known"]["Main"]["classification"] == {"error": 1}
+        assert (
+            "private" not in json.dumps(result)
+            and b"private" not in (state / shadow.DB).read_bytes()
+        )
+
+
+@pytest.fixture
+def synthetic(tmp_path):
+    binary = os.environ.get("APSIS_TEST_CLI")
+    if not binary:
+        pytest.skip(
+            "set APSIS_TEST_CLI to an absolute trusted packaged CLI for the smoke test"
+        )
+    path = tmp_path / "private title.mkv"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=duration=0.1",
+            "-c:a",
+            "flac",
+            "-threads",
+            "1",
+            "-metadata:s:a:0",
+            "language=eng",
+            str(path),
+        ],
+        check=True,
+    )
+    return path, binary
+
+
+def test_packaged_webm_limit_advances(synthetic, tmp_path, capsys):
+    src, binary = synthetic
+    cfg = config(tmp_path / "media")
+    cfg.profiles["main"] = profile(mode="shadow", apsis_cli=binary)
+    root, _, _, args = inputs(tmp_path, cfg)
+    webm, mkv = root / "00.mkv", root / "01.mkv"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src),
+            "-c:a",
+            "libopus",
+            "-threads",
+            "1",
+            "-f",
+            "webm",
+            str(webm),
+        ],
+        check=True,
+    )
+    shutil.copyfile(src, mkv)
+    before = webm.read_bytes(), mkv.read_bytes()
+    args += ["--limit", "1"]
+    first = run(args, capsys)
+    assert first["progress"]["attempted"] == 1 and first["progress"]["errors"] == 0
+    assert first["last_known"]["Main"]["classification"] == {"rust_out_of_scope": 1}
+    second = run(args, capsys)
+    assert second["progress"]["skipped"] == second["progress"]["attempted"] == 1
+    assert second["last_known"]["Main"]["classification"] == {
+        "rust_out_of_scope": 1,
+        "rust_advisory": 1,
+    }
+    assert run(args, capsys)["progress"]["skipped"] == 2
+    assert (webm.read_bytes(), mkv.read_bytes()) == before
+
+
+def test_real_packaged_cli_synthetic(
+    synthetic,
+    plugin,  # noqa: F811
+    tmp_path,
+    capsys,
+    caplog,
+):
+    src, binary = synthetic
+    before = src.read_bytes()
+    plugin._CFG.profiles["preview"] = profile(apsis_cli=binary)
+    caplog.set_level(logging.INFO)
+    assert plugin.on_library_management_file_test({"path": str(src)}) == {
+        "path": str(src)
+    }
+    worker = {
+        "original_file_path": str(src),
+        "file_in": str(src),
+        "file_out": str(tmp_path / "out.mkv"),
+    }
+    assert plugin.on_worker_process(worker)["exec_command"] == []
+    assert (
+        caplog.text.count('"status": "rust_advisory"') == 2
+        and "private" not in caplog.text
+    )
+    cfg = config(tmp_path / "media")
+    cfg.profiles["main"] = profile("movie", mode="shadow", apsis_cli=binary)
+    root, state, _, args = inputs(tmp_path, cfg)
+    media = root / src.name
+    shutil.copyfile(src, media)
+    summary = run(args, capsys)
+    assert summary["last_known"]["Main"]["classification"] == {"rust_advisory": 1}
+    assert run(args, capsys)["progress"]["skipped"] == 1
+    assert (
+        "private" not in json.dumps(summary)
+        and b"private" not in (state / shadow.DB).read_bytes()
+    )
+    assert (
+        media.read_bytes() == src.read_bytes() == before
+        and not Path(worker["file_out"]).exists()
+    )
