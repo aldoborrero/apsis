@@ -85,11 +85,9 @@ pub fn build_audio_plan(streams: &[StreamInfo], config: &AudioConfig) -> Vec<Aud
 
     // add_mono mirrors add_stereo but downmixes to 1 channel; skip if a mono track
     // in that language is already present.
-    let mono_langs: HashSet<&str> = config
-        .add_mono
-        .as_ref()
-        .map(|m| m.languages.iter().map(String::as_str).collect())
-        .unwrap_or_default();
+    let mono_langs: HashSet<&str> = config.add_mono.as_ref().map_or_else(HashSet::new, |m| {
+        m.languages.iter().map(String::as_str).collect()
+    });
     let mut mono_present: HashSet<String> = mono_langs
         .iter()
         .filter(|&&lang| kept.iter().any(|s| s.language == lang && s.channels <= 1))

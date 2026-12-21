@@ -1115,7 +1115,7 @@ mod tests {
         let inv = observe(&m, &f);
         assert_eq!(inv.blockers, []);
         for (i, t) in inv.tracks.iter().enumerate() {
-            let i = i as u32;
+            let i = u32::try_from(i).unwrap();
             assert_eq!(t.mapping, unique(10 - i, if i == 0 { 0 } else { 5 - i }));
         }
     }
@@ -1201,7 +1201,7 @@ mod tests {
             == Mapping::Ambiguous {
                 global_indices: vec![6, 7]
             }));
-        assert!(!inv.blockers.is_empty());
+        assert_ne!(inv.blockers, []);
     }
 
     #[test]

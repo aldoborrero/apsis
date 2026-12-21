@@ -318,7 +318,7 @@ mod tests {
                 global_index: index,
                 type_index: index,
             },
-            mkvmerge: meta(json!({"properties":props})),
+            mkvmerge: Metadata([("properties".into(), props)].into_iter().collect()),
         });
         inv.streams.push(Stream {
             global_index: Some(index),
@@ -372,7 +372,7 @@ mod tests {
         assert_eq!(v["es-MX"].forced_subtitles.state, Presence::NotObserved);
         assert_eq!(v["es-419"].audio.state, Presence::Observed);
         assert_eq!(v["es-419"].full_subtitles.state, Presence::NotObserved);
-        assert!(review_groups.is_empty());
+        assert_eq!(review_groups, []);
     }
 
     #[test]
@@ -408,7 +408,7 @@ mod tests {
         assert_eq!(v["es-ES"].full_subtitles.state, Presence::Indeterminate);
         assert_eq!(v["es-ES"].forced_subtitles.state, Presence::Indeterminate);
         assert_eq!(v["es-419"].full_subtitles.state, Presence::NotObserved);
-        assert!(review_groups.is_empty());
+        assert_eq!(review_groups, []);
     }
 
     #[test]
@@ -450,7 +450,7 @@ mod tests {
         assert_eq!(es.special_subtitles, [uid(1), uid(2)]);
         assert_eq!(es.full_subtitles.state, Presence::Indeterminate);
         assert_eq!(es.forced_subtitles.state, Presence::Indeterminate);
-        assert!(review_groups.is_empty());
+        assert_eq!(review_groups, []);
         for id in [3, 4] {
             add(
                 &mut inv,
@@ -507,7 +507,7 @@ mod tests {
             assert_eq!(v[variant].audio.state, Presence::Indeterminate);
         }
         assert_eq!(v["es-419"].full_subtitles.state, Presence::Indeterminate);
-        assert!(review_groups.is_empty());
+        assert_eq!(review_groups, []);
     }
 
     #[test]

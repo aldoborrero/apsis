@@ -56,7 +56,7 @@ impl Fixture {
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(code));
-        assert!(out.stderr.is_empty());
+        assert_eq!(out.stderr.as_slice(), b"");
         assert!(!String::from_utf8_lossy(&out.stdout).contains("DEad0123"));
         let envelope: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(envelope["ok"], code == 0);
