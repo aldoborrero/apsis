@@ -114,15 +114,19 @@ fn probe_tags<'a>(stream: &'a Stream, key: &'static str) -> impl Iterator<Item =
         .filter_map(move |(k, v)| k.eq_ignore_ascii_case(key).then_some(v))
 }
 
-// Explicit opt-in, not the complement of the retained set. Only exact, bare
-// MKV IETF declarations qualify: no second ISO normalizer, inferred variants,
-// or reconsideration of a language conflict resolved by the language lane.
-fn outside(base: &str, lang: &TrackLanguage, library: LibraryKind) -> bool {
+// Base-language profile, not the complement of the retained set. Coverage can
+// report this fact alone; it never suffices for an exclusion.
+pub(super) fn outside_profile(base: &str, library: LibraryKind) -> bool {
     const OTHER: &[&str] = &[
         "pt", "fr", "zh", "de", "it", "cs", "da", "el", "fi", "hu", "ko", "nl", "no", "pl", "ro",
         "sv", "tr",
     ];
-    (OTHER.contains(&base) || (base == "ja" && library != LibraryKind::Anime))
+    OTHER.contains(&base) || (base == "ja" && library != LibraryKind::Anime)
+}
+
+// Only exact, bare MKV IETF declarations qualify for the exclusion lane.
+fn outside(base: &str, lang: &TrackLanguage, library: LibraryKind) -> bool {
+    outside_profile(base, library)
         && lang
             .ietf
             .as_deref()
@@ -436,14 +440,30 @@ fn technical_title(title: &str, display: &str, stream: &Stream) -> bool {
         };
         (codec, &[])
     };
-    let normalized = title.to_lowercase().replace(['(', ')', '[', ']', '|'], " ");
+    let mut groups = [language, codec, layout];
+    let normalized = title.to_lowercase();
+    if stream.kind == TrackKind::Audio && normalized.contains(" / ") {
+        // Legacy _track_title: three whole fields, one per fact. Don't strip
+        // arbitrary slashes or discard a regional qualifier, edition or profile.
+        for field in normalized.split(" / ") {
+            let Some(group) = groups.iter_mut().find(|aliases| {
+                aliases
+                    .iter()
+                    .any(|alias| field.trim().eq_ignore_ascii_case(alias))
+            }) else {
+                return false;
+            };
+            *group = &[];
+        }
+        return groups.iter().all(|g| g.is_empty());
+    }
+    let normalized = normalized.replace(['(', ')', '[', ']', '|'], " ");
     let normalized = normalized
         .split_whitespace()
         .filter(|w| *w != "-")
         .collect::<Vec<_>>()
         .join(" ");
     let mut remaining = normalized.as_str();
-    let mut groups = [language, codec, layout];
     while !remaining.is_empty() {
         let mut matched = false;
         for group in &mut groups {
@@ -1222,6 +1242,111 @@ mod tests {
             inv.streams[0].ffprobe.0["tags"]["language"] = json!(s.language);
             assert_eq!(decision(&inv, 1).suggestions, None);
         }
+    }
+
+    fn stereo_title(iso: &str, ietf: Option<&str>, title: &str) -> Inventory {
+        let mut inv = fixture();
+        add(&mut inv, 1, true, Some(iso), ietf, Some(title));
+        inv.streams[0].ffprobe.0["channels"] = json!(2);
+        inv.streams[0].ffprobe.0["channel_layout"] = json!("stereo");
+        inv
+    }
+
+    #[test]
+    fn slash_audio_titles_suggest_only_corroborated_names() {
+        for (iso, tag, title, raw, codec_id, expected) in [
+            (
+                "eng",
+                "en",
+                "English / AAC / Stereo",
+                "aac",
+                "A_AAC",
+                "Inglés (AAC 2.0)",
+            ),
+            (
+                "jpn",
+                "ja",
+                "2.0 / Japanese / Dolby Digital Plus",
+                "eac3",
+                "A_EAC3",
+                "Japonés (E-AC-3 2.0)",
+            ),
+            (
+                "spa",
+                "es-419",
+                "Spanish / AAC / Stereo",
+                "aac",
+                "A_AAC",
+                "Español Latino (AAC 2.0)",
+            ),
+        ] {
+            let mut inv = stereo_title(iso, Some(tag), title);
+            inv.streams[0].ffprobe.0["codec_name"] = json!(raw);
+            inv.tracks[0].mkvmerge.0["properties"]["codec_id"] = json!(codec_id);
+            let d = decision(&inv, 1);
+            assert_eq!(d.advice, Advice::Review);
+            assert_eq!(d.reasons, ["existing_title"]);
+            assert_eq!(
+                d.suggestions.unwrap(),
+                MetadataSuggestions {
+                    name: Some(expected.into()),
+                    ..Default::default()
+                }
+            );
+            inv.tracks[0].mkvmerge.0["properties"]["track_name"] = json!(expected);
+            inv.streams[0].ffprobe.0["tags"]["title"] = json!(expected);
+            assert_eq!(decision(&inv, 1).suggestions, None);
+        }
+        let inv = stereo_title("spa", None, "Spanish / AAC / Stereo");
+        assert_eq!(report(&inv).by_uid[&uid(1)].region, None);
+        assert_eq!(decision(&inv, 1).suggestions, None);
+    }
+
+    #[test]
+    fn slash_audio_titles_do_not_override_meaningful_or_unverified_metadata() {
+        for title in [
+            "English / AAC / 5.1",
+            "English / FLAC / Stereo",
+            "Japanese / AAC / Stereo",
+            "English / AAC-LC / Stereo",
+            "English / AAC / Stereo Commentary",
+            "English / AAC / Stereo / Theatrical",
+            "English (UK) / AAC / Stereo",
+            "English / AAC / AAC",
+            "English AAC / Stereo",
+            "English/AAC/Stereo",
+            "English / AAC / Stereo /",
+        ] {
+            let inv = stereo_title("eng", Some("en"), title);
+            assert_eq!(decision(&inv, 1).suggestions, None, "{title}");
+        }
+        let inv = stereo_title("eng", Some("en"), "English / AAC / Stereo");
+        let mut no_layout = inv.clone();
+        no_layout.streams[0].ffprobe.0.remove("channel_layout");
+        let mut wrong_count = inv.clone();
+        wrong_count.streams[0].ffprobe.0["channels"] = json!(6);
+        let mut commentary = inv.clone();
+        commentary.tracks[0].mkvmerge.0["properties"]["flag_commentary"] = json!(true);
+        let mut different_title = inv.clone();
+        different_title.streams[0].ffprobe.0["tags"]["title"] = json!("English");
+        for inv in [no_layout, wrong_count, commentary, different_title] {
+            let d = decision(&inv, 1);
+            assert_eq!(d.advice, Advice::Review);
+            assert_eq!(d.suggestions, None);
+        }
+        let mut collision = inv;
+        add(
+            &mut collision,
+            2,
+            true,
+            Some("eng"),
+            Some("en"),
+            Some("INGLE\u{301}S (AAC 2.0)"),
+        );
+        let d = decision(&collision, 1);
+        assert_eq!(d.advice, Advice::Review);
+        assert_eq!(d.suggestions, None);
+        assert!(d.reasons.iter().any(|r| r == "name_collision"));
     }
 
     #[test]

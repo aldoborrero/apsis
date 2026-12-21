@@ -11,7 +11,7 @@ use super::{
         Advice, Decision, EvidenceState, Inventory, LanguageReport, PolicyReport, PolicyResult,
         Role, SourceIdentity, TrackKind, TrackLanguage, TrackUid,
     },
-    policy::{Protection, protection},
+    policy::{Protection, outside_profile, protection},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +71,18 @@ pub struct ReviewGroup {
     pub by_variant: BTreeMap<String, Vec<TrackUid>>,
 }
 
+/// Disjoint counts of reviewed subtitles whose declared base language is
+/// outside this library's profile. Neither bucket asserts ordinary text,
+/// redundancy or a replacement.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutsideProfileReviews {
+    /// A language observation only. Flags may be missing, titles meaningful,
+    /// and subtitles styled or image-based; this is not a removal candidate.
+    pub language_only: u64,
+    /// The same observation with an explicit policy protection (e.g. forced).
+    pub protected: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CoverageBlocker {
@@ -94,6 +106,9 @@ pub enum CoverageResult {
         unresolved_audio: Vec<TrackUid>,
         unresolved_subtitles: Vec<TrackUid>,
         review_groups: Vec<ReviewGroup>,
+        /// Omitted if empty (or on older reports). Never an action counter.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outside_profile_subtitle_reviews: Option<OutsideProfileReviews>,
     },
 }
 
@@ -185,6 +200,7 @@ fn summarize(
     let mut unresolved_audio = Vec::new();
     let mut unresolved_subtitles = Vec::new();
     let mut groups = BTreeMap::<(ReviewKind, &str), BTreeMap<String, Vec<TrackUid>>>::new();
+    let mut outside_reviews = None;
     let mut rows = 0;
     // Bindings iterates by UID, so both group order and member order are stable.
     for (uid, stream) in bindings.streams {
@@ -218,14 +234,22 @@ fn summarize(
         let spanish =
             (base == "es").then(|| by_declared_variant.entry(variant.clone()).or_default());
         let track = &inventory.tracks[bindings.tracks[&uid].expect("unique binding")];
-        if let Some(kind) = observe(
-            uid,
-            lang,
-            decision,
-            audio,
-            protection(track, stream, lang),
-            spanish,
-        ) {
+        let protection = protection(track, stream, lang);
+        if !audio
+            && matches!(decision.advice, Advice::Review)
+            && (lang.iso639.is_some() || lang.ietf.is_some())
+            && outside_profile(base, policy.library)
+        {
+            // Exactly once per uniquely joined subtitle; the u32 global-index
+            // space bounds the sum. No alternative or ordinary flags inferred.
+            let counts = outside_reviews.get_or_insert_with(OutsideProfileReviews::default);
+            if protection == Protection::None {
+                counts.language_only += 1;
+            } else {
+                counts.protected += 1;
+            }
+        }
+        if let Some(kind) = observe(uid, lang, decision, audio, protection, spanish) {
             groups
                 .entry((kind, base))
                 .or_default()
@@ -261,6 +285,7 @@ fn summarize(
         unresolved_audio,
         unresolved_subtitles,
         review_groups,
+        outside_profile_subtitle_reviews: outside_reviews,
     })
 }
 
@@ -494,6 +519,7 @@ mod tests {
             unresolved_audio,
             unresolved_subtitles,
             review_groups,
+            ..
         } = analyze(&inv)
         else {
             panic!()
@@ -593,6 +619,186 @@ mod tests {
             v["es-ES"].full_subtitles.uids,
             [uid(1), uid(2), uid(3), uid(4)]
         );
+    }
+
+    #[test]
+    fn outside_profile_is_library_specific_and_advisory_even_without_ietf() {
+        let mut inv = fixture();
+        add(&mut inv, 1, false, json!({"language":"jpn"}));
+        add(
+            &mut inv,
+            2,
+            false,
+            json!({"language":"jpn","language_ietf":"ja"}),
+        );
+        let labels = analyze_languages(&inv);
+        for library in [LibraryKind::Tv, LibraryKind::Anime] {
+            let policy = advise(&inv, &labels, library);
+            let result = analyze_coverage(&inv, &labels, &policy).result;
+            let mut wire = serde_json::to_value(&result).unwrap();
+            let key = "outside_profile_subtitle_reviews";
+            if library == LibraryKind::Tv {
+                // No other subtitle or anchor, and the protective flags are absent.
+                let PolicyResult::Advisory { by_uid } = &policy.result else {
+                    panic!()
+                };
+                assert!(by_uid.values().all(|d| d.advice == Advice::Review));
+                assert_eq!(wire[key], json!({"language_only":2,"protected":0}));
+                wire.as_object_mut().unwrap().remove(key);
+                assert!(matches!(
+                    serde_json::from_value::<CoverageResult>(wire).unwrap(),
+                    CoverageResult::Advisory {
+                        outside_profile_subtitle_reviews: None,
+                        ..
+                    }
+                ));
+            } else {
+                assert!(wire.get(key).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn outside_profile_counts_do_not_imply_ordinary_text_or_a_removal_candidate() {
+        let mut inv = fixture();
+        for (i, (mkv_codec, ff_codec)) in
+            [("S_TEXT/ASS", "ass"), ("S_HDMV/PGS", "hdmv_pgs_subtitle")]
+                .into_iter()
+                .enumerate()
+        {
+            add(
+                &mut inv,
+                i as u64 + 1,
+                false,
+                json!({"language_ietf":"fr","codec_id":mkv_codec}),
+            );
+            inv.streams[i]
+                .ffprobe
+                .0
+                .insert("codec_name".into(), json!(ff_codec));
+        }
+        add(
+            &mut inv,
+            3,
+            false,
+            json!({"language":"fra","forced_track":true}),
+        );
+        add(
+            &mut inv,
+            4,
+            false,
+            json!({"language":"fra","track_name":"Signs & Songs"}),
+        );
+        let (labels, policy) = reports(&inv);
+        let PolicyResult::Advisory { by_uid } = &policy.result else {
+            panic!()
+        };
+        assert!(by_uid.values().all(|d| d.advice == Advice::Review));
+        let CoverageResult::Advisory {
+            outside_profile_subtitle_reviews,
+            review_groups,
+            ..
+        } = analyze_coverage(&inv, &labels, &policy).result
+        else {
+            panic!()
+        };
+        assert_eq!(
+            outside_profile_subtitle_reviews,
+            Some(OutsideProfileReviews {
+                language_only: 2,
+                protected: 2
+            })
+        );
+        assert!(review_groups.is_empty());
+    }
+
+    #[test]
+    fn outside_profile_counts_reviews_only_even_with_a_proven_anchor() {
+        let mut inv = fixture();
+        for (i, tags) in [
+            json!({"language":"eng", "track_name":"Full"}),
+            json!({"language":"jpn"}),
+            json!({"language":"jpn", "language_ietf":"ja"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut props = json!({
+                "codec_id":"S_TEXT/UTF8", "enabled_track":true, "default_track":false,
+                "forced_track":false, "flag_hearing_impaired":false, "flag_visual_impaired":false,
+                "flag_text_descriptions":false, "flag_commentary":false, "flag_original":false,
+            });
+            props
+                .as_object_mut()
+                .unwrap()
+                .extend(tags.as_object().unwrap().clone());
+            add(&mut inv, i as u64 + 1, false, props);
+            inv.streams[i].ffprobe.0.insert(
+                "disposition".into(),
+                json!({"default":0,"captions":0,"lyrics":0,"karaoke":0}),
+            );
+        }
+        let (labels, policy) = reports(&inv);
+        let PolicyResult::Advisory { by_uid } = &policy.result else {
+            panic!()
+        };
+        assert_eq!(by_uid[&uid(2)].advice, Advice::Review);
+        assert_eq!(
+            by_uid[&uid(3)].advice,
+            Advice::ProposeExclusion { anchor_uid: uid(1) }
+        );
+        let CoverageResult::Advisory {
+            outside_profile_subtitle_reviews,
+            ..
+        } = analyze_coverage(&inv, &labels, &policy).result
+        else {
+            panic!()
+        };
+        assert_eq!(
+            outside_profile_subtitle_reviews,
+            Some(OutsideProfileReviews {
+                language_only: 1,
+                protected: 0
+            })
+        );
+    }
+
+    #[test]
+    fn outside_profile_ignores_audio_doubt_undeclared_and_unknown_policy_languages() {
+        let mut inv = fixture();
+        add(
+            &mut inv,
+            1,
+            true,
+            json!({"language":"jpn", "flag_original":true}),
+        );
+        add(
+            &mut inv,
+            2,
+            false,
+            json!({"language":"fra", "language_ietf":"ja"}),
+        );
+        add(
+            &mut inv,
+            3,
+            false,
+            json!({"language":"fra", "track_name":"Bilingual"}),
+        );
+        add(&mut inv, 4, false, json!({"track_name":"Japanese"}));
+        add(&mut inv, 5, false, json!({"language":"ast"}));
+        add(&mut inv, 6, false, json!({}));
+        inv.streams[5]
+            .ffprobe
+            .0
+            .insert("tags".into(), json!({"language":"ja"}));
+        let CoverageResult::Advisory {
+            outside_profile_subtitle_reviews,
+            ..
+        } = analyze(&inv)
+        else {
+            panic!()
+        };
+        assert_eq!(outside_profile_subtitle_reviews, None);
     }
 
     #[test]

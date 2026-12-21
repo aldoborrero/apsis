@@ -170,12 +170,19 @@ and `coverage` are not required from an older CLI. In `last_known`, per library:
 | `rust_mapping_rows` / `_files`, `rust_blocker_rows` / `_files` | MKV track rows by type and reported mapping status (even when UID is unusable); final policy blocker rows by code, not unique tracks. Only count propagated blockers once, not again in inventory and languages. |
 | `rust_probe_blocker_files` | Files with a confirmed probe blocker. Generic probe errors are not counts of this kind. |
 | `rust_coverage_tracks` / `_files` | UIDs / files per reported category, including unresolved audio and subtitles. Files additionally count one state per exact `es-ES`/`es-419` and class, or the coverage blocker. Only positive observations are pooled under `es_other_declared` for other declared countries/regions. `not_observed` is **not** proof that a dub or matching subtitle is missing. No coverage series from an older CLI means **not reported**. |
+| `rust_outside_profile_subtitle_review_tracks` / `_files` | Subtitle UIDs / files for each reported `language_only` or `protected` observation. Both are already counted as `review`; do not add them to action totals. `language_only` does not mean ordinary or removable. An absent series means **not reported**, including for older CLIs. |
 | `rust_review_groups`, `rust_group_member_tracks` / `_files` | Group count / member UIDs / files by `audio` or `full_subtitle`. Alternatives for review, not pairs, duplicate counts or removal candidates. |
 
 A file contributes at most one to each `_files` key even if several tracks have
 the same signal. Keys can overlap. No UID, variant from free text, suggested
 value, title, blocker field path or raw probe diagnostic is persisted in these
 series. Cache invalidation and `--refresh` apply to blocked observations too.
+
+`errors.media_limit` and `errors.media_timeout` mean a metadata tool exceeded
+its output budget or deadline inside the CLI. `cli_limit` and `cli_timeout`
+refer instead to the adapter's own budgets. These are errors, not partial or
+blocked observations: they remain visible in `last_known` but the next run
+attempts the file again, even without `--refresh`.
 
 ### Run and monitor on Linux
 

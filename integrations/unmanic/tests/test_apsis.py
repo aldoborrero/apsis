@@ -287,6 +287,7 @@ def test_extended_counts_by_file_track_and_kind(tmp_path, monkeypatch):
     path.touch()
     status, c = inspect_payload(monkeypatch, path, extended_wire(path))
     assert status == "rust_advisory"
+    assert not any("outside_profile" in key for key in c)  # older producer
     assert c["rust_advice_tracks"] == {"review": 2, "keep": 2}
     assert c["rust_action_tracks"] == {
         "audio:keep": 2,
@@ -367,6 +368,66 @@ def test_invalid_additions_fail_closed(tmp_path, monkeypatch, field, value):
 
 
 @pytest.mark.parametrize(
+    "counts",
+    [
+        None,
+        [],
+        {},
+        {"language_only": 1},
+        {"language_only": 1, "protected": 0, "private": 1},
+        {"language_only": False, "protected": 1},
+        {"language_only": 0, "protected": True},
+        {"language_only": "1", "protected": 0},
+        {"language_only": 0, "protected": 1.0},
+        {"language_only": -1, "protected": 2},
+        {"language_only": 0, "protected": 0},
+        {"language_only": 1, "protected": 2},
+        {"language_only": 2**64, "protected": 0},
+    ],
+)
+def test_invalid_outside_profile_counts(tmp_path, monkeypatch, counts):
+    path = tmp_path / "private.mkv"
+    path.touch()
+    payload = extended_wire(path)
+    payload["result"]["coverage"]["result"]["outside_profile_subtitle_reviews"] = counts
+    with pytest.raises(apsis.Failure, match="^invalid_media_v1$"):
+        inspect_payload(monkeypatch, path, payload)
+
+
+def test_outside_profile_sum_uses_only_subtitles_in_review(tmp_path, monkeypatch):
+    path = tmp_path / "private.mkv"
+    path.touch()
+    payload = extended_wire(path)
+    r = payload["result"]
+    coverage = r["coverage"]["result"]
+    labels = r["languages"]["by_uid"]
+    rows = r["policy"]["result"]["by_uid"]
+    # Two reviews and two subtitles, but only one reviewed subtitle.
+    rows["2"] = {"advice": {"action": "review"}, "reasons": ["name_collision"]}
+    labels["3"].update(language="ja", region=None)
+    coverage["by_declared_variant"]["es-MX"]["special_subtitles"] = []
+    labels["4"].update(state="consistent", language="en", reasons=[])
+    coverage["unresolved_subtitles"] = []
+    rows["4"] = {
+        "advice": {
+            "action": "keep",
+            "name": None,
+            "language": None,
+            "language_ietf": None,
+        },
+        "reasons": ["retained_subtitle"],
+    }
+    counts = {"language_only": 0, "protected": 1}
+    coverage["outside_profile_subtitle_reviews"] = counts
+    _, c = inspect_payload(monkeypatch, path, payload)
+    assert c["rust_advice_tracks"]["review"] == 2
+    assert c["rust_outside_profile_subtitle_review_tracks"] == {"protected": 1}
+    counts["language_only"] = 1
+    with pytest.raises(apsis.Failure, match="^invalid_media_v1$"):
+        inspect_payload(monkeypatch, path, payload)
+
+
+@pytest.mark.parametrize(
     "field,role,reason",
     [
         ("full_subtitles", "full", "existing_title"),
@@ -419,6 +480,11 @@ def test_unknown_codec_counts_file_without_hiding_blockers(tmp_path, monkeypatch
         c["rust_coverage_files"] == {"upstream_blocked": 1}
         and "rust_advice_tracks" not in c
     )
+    coverage = result["coverage"]["result"]
+    coverage["outside_profile_subtitle_reviews"] = {"language_only": 1, "protected": 0}
+    with pytest.raises(apsis.Failure, match="^invalid_media_v1$"):
+        inspect_payload(monkeypatch, path, payload)
+    del coverage["outside_profile_subtitle_reviews"]
     for bad in ("mp3_header_missing", None, "private"):
         result["probe_blocker"] = bad
         with pytest.raises(apsis.Failure, match="invalid_media_v1"):
@@ -794,12 +860,12 @@ def test_sweep_mixed_fingerprints_and_errors(tmp_path, monkeypatch, capsys):
     assert run(args, capsys)["last_known"]["Main"]["classification"] == {"noop": 2}
 
 
-def media_type_error():
+def media_error(code="media_type"):
     return {
         "schema_version": 1,
         "command": "inspect",
         "ok": False,
-        "error": {"code": "media_type", "message": "private diagnostic"},
+        "error": {"code": code, "message": "private diagnostic"},
     }
 
 
@@ -826,12 +892,12 @@ def test_only_clean_stable_media_type_is_cacheable(tmp_path, monkeypatch, capsys
     binary = executable(
         tmp_path,
         "os.write(2, b'private stderr')\n"
-        f"print({json.dumps(media_type_error())!r})\nsys.exit(5)\n",
+        f"print({json.dumps(media_error())!r})\nsys.exit(5)\n",
     )
     cfg.profiles["main"] = profile(mode="shadow", apsis_cli=binary)
     root, state, _, args = inputs(tmp_path, cfg)
     (root / "00.mkv").touch()
-    error = media_type_error()
+    error = media_error()
     rc = 0 if case == "exit_0" else 3 if case == "exit_3" else 5
     error.update(
         {
@@ -871,8 +937,83 @@ def test_only_clean_stable_media_type_is_cacheable(tmp_path, monkeypatch, capsys
         )
 
 
+@pytest.mark.parametrize("code", ["media_limit", "media_timeout"])
+def test_tool_limits_remain_errors_once_per_file_per_run(
+    tmp_path, monkeypatch, capsys, code
+):
+    binary = tmp_path / "private cli"
+    binary.touch()
+    cfg = config(tmp_path / "media")
+    cfg.profiles["main"] = profile(mode="shadow", apsis_cli=str(binary))
+    root, state, _, args = inputs(tmp_path, cfg)
+    files = [root / f"private-{i}.mkv" for i in range(2)]
+    for path in files:
+        path.touch()
+    calls = []
+
+    def limit(_, __, path):
+        calls.append(path)
+        return 5, json.dumps(media_error(code)).encode() + b"\n"
+
+    monkeypatch.setattr(apsis, "_capture", limit)
+    for _ in range(2):  # no --refresh: errors are not cache hits
+        calls.clear()
+        report = run(args, capsys, 1)
+        assert sorted(calls) == files
+        assert report["progress"]["errors"] == report["progress"]["attempted"] == 2
+        assert report["last_known"]["Main"] == {
+            "classification": {"error": 2},
+            "errors": {code: 2},
+        }
+        assert "private" not in json.dumps(report)
+        assert b"private" not in (state / shadow.DB).read_bytes()
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("timeout", "media_timeout"),
+        ("message_only", "cli_failed"),
+        ("exit_zero", "invalid_media_v1"),
+        ("result", "invalid_media_v1"),
+        ("version", "invalid_media_v1"),
+        ("no_lf", "invalid_media_v1"),
+        ("blocker", "invalid_media_v1"),
+        ("source", "invalid_media_v1"),
+        ("changed", "source_changed"),
+    ],
+)
+def test_only_valid_tool_error_codes_propagate(tmp_path, monkeypatch, case, expected):
+    path = tmp_path / "private.mkv"
+    path.touch()
+    payload = media_error("media_limit")
+    if case == "timeout":
+        payload["error"]["code"] = "media_timeout"
+    elif case == "message_only":
+        payload["error"].update(code="private", message="media_limit")
+    elif case == "result":
+        payload["result"] = {}
+    elif case == "version":
+        payload["schema_version"] = True
+    elif case == "blocker":
+        payload["error"]["probe_blocker"] = "mp3_header_missing"
+    elif case == "source":
+        payload["error"]["source"] = {}
+
+    def capture(*_):
+        if case == "changed":
+            path.write_bytes(b"new")
+        return (0 if case == "exit_zero" else 5), json.dumps(payload).encode() + (
+            b"" if case == "no_lf" else b"\n"
+        )
+
+    monkeypatch.setattr(apsis, "_capture", capture)
+    with pytest.raises(apsis.Failure, match=f"^{expected}$"):
+        apsis.inspect_media("/bin/apsis", "tv", path)
+
+
 def mp3_error(path):
-    payload = media_type_error()
+    payload = media_error()
     payload["error"].update(
         code="media_failed",
         probe_blocker="mp3_header_missing",
@@ -1065,6 +1206,9 @@ def test_packaged_cli_preserves_collisions_roles_and_uncertainty(synthetic, tmp_
         ("es-MX", "Spanish", "0"),
         ("es", "Full", "0"),
         ("es-ES", "Forced", "1"),
+        ("ja", "Edition A", "0"),
+        ("ja", "Edition B", "0"),
+        ("ja", "Forced", "1"),
     ]:
         argv.extend(
             [
@@ -1083,11 +1227,38 @@ def test_packaged_cli_preserves_collisions_roles_and_uncertainty(synthetic, tmp_
     assert status == "rust_advisory"
     assert c["rust_reason_tracks"]["subtitle:name_collision"] == 2
     assert "subtitle:rename" not in c["rust_action_tracks"]
-    assert c["rust_role_tracks"]["subtitle:flag_roles:forced"] == 1
+    assert c["rust_role_tracks"]["subtitle:flag_roles:forced"] == 2
+    assert c["rust_outside_profile_subtitle_review_tracks"] == {
+        "language_only": 2,
+        "protected": 1,
+    }
+    assert c["rust_outside_profile_subtitle_review_files"] == {
+        "language_only": 1,
+        "protected": 1,
+    }
     assert c["rust_coverage_tracks"]["es-ES:forced_subtitles"] == 1
     assert c["rust_coverage_tracks"]["unresolved_subtitles"] == 1
     assert c["rust_coverage_files"]["es-419:full_subtitles:indeterminate"] == 1
     assert "private" not in json.dumps(c) and mkv.read_bytes() == before
+
+
+def test_packaged_cli_reports_oversized_codec_private_data(synthetic, tmp_path):
+    src, binary = synthetic
+    # ASS headers become CodecPrivate; mkvmerge -J hex-encodes the 5 MiB
+    # comment block. The real tool hits the CLI budget, not the adapter pipe.
+    sub = tmp_path / "private.ass"
+    sub.write_text(
+        "[Script Info]\nScriptType: v4.00+\n"
+        + (";" + "x" * 1022 + "\n") * 5120
+        + "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,x\n"
+    )
+    mkv = tmp_path / "private-limit.mkv"
+    subprocess.run(["mkvmerge", "-q", "-o", mkv, src, sub], check=True, timeout=15)
+    before = mkv.read_bytes()
+    with pytest.raises(apsis.Failure, match="^media_limit$"):
+        apsis.inspect_media(binary, "tv", mkv)
+    assert mkv.read_bytes() == before
 
 
 def test_packaged_webm_limit_advances(synthetic, tmp_path, capsys):

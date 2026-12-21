@@ -324,6 +324,18 @@ def _coverage_counts(report, source, decision, labels, kinds, details):
         return len(uids)
 
     advice = decision["by_uid"]
+    if "outside_profile_subtitle_reviews" in result:
+        counts = result["outside_profile_subtitle_reviews"]
+        _check(
+            isinstance(counts, dict) and counts.keys() == {"language_only", "protected"}
+        )
+        _check(all(type(n) is int and n >= 0 for n in counts.values()))
+        # Advisory rows were already validated and counted once per UID. No
+        # second language or role classifier in the adapter.
+        reviews = details.get("rust_action_tracks", {}).get("subtitle:review", 0)
+        _check(0 < sum(counts.values()) <= reviews)
+        for key, n in counts.items():
+            _count(details, "outside_profile_subtitle_review", key, n)
 
     def plain_full(uid):
         return (
@@ -455,6 +467,10 @@ def _summary(rc, raw, path, source, content):
                 "rust_probe_blocker_files": {"mp3_header_missing": 1}
             }
         _check("source" not in error)
+        # Tool budgets, not the adapter's own pipe limits/deadline. These are
+        # retryable failures, not observations; never forward a free-text code.
+        if error["code"] in ("media_limit", "media_timeout"):
+            raise Failure(error["code"])
         require(error["code"] == "media_type", "cli_failed")
         return "rust_out_of_scope", {}
     _check(rc == 0 and wire["ok"] is True and "error" not in wire)
@@ -545,9 +561,10 @@ def inspect_media(binary, content, path, *, original=None, expected=None):
                 "mtime_ns": str(st.st_mtime_ns),
                 "ctime_ns": str(st.st_ctime_ns),
             }
-            summary = _summary(rc, raw, resolved, source, content)
-            stable()
-            return summary
+            try:
+                return _summary(rc, raw, resolved, source, content)
+            finally:
+                stable()  # do not attribute a typed error to a changed input
         finally:
             os.close(fd)
     except Failure:

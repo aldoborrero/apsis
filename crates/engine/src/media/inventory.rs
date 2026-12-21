@@ -644,8 +644,24 @@ fn compare(t: &Track, s: &Stream) -> Pair {
             }
         }
     }
+    let probe_language = tag("language");
+    let is_zxx = |tag: &str| tag.eq_ignore_ascii_case("zxx");
+    let probe_zxx = probe_language.is_some_and(is_zxx);
     for k in ["language", "language_ietf"] {
-        if let Some((a, b)) = prop(k).and_then(Value::as_str).zip(tag("language")) {
+        let declared = prop(k).and_then(Value::as_str);
+        let declared_zxx = declared.is_some_and(is_zxx);
+        // On video, zxx explicitly declares no linguistic content. It is
+        // neither an ordinary ISO language nor a wildcard. Require both
+        // legacy observations; an optional IETF declaration must agree too.
+        if t.kind == TrackKind::Video
+            && s.kind == TrackKind::Video
+            && (k == "language" || declared.is_some())
+            && (declared_zxx || probe_zxx)
+        {
+            resolved &= declared_zxx && probe_zxx;
+            continue;
+        }
+        if let Some((a, b)) = declared.zip(probe_language) {
             match language_compatible(a, b) {
                 Some(false) => return Pair::Conflict(k),
                 None => resolved = false,
@@ -1354,6 +1370,81 @@ mod tests {
         );
     }
     #[test]
+    fn subtitle_titles_only_separate_complete_noncontested_pairs() {
+        for (codec_id, name) in [("S_TEXT/UTF8", "subrip"), ("S_TEXT/ASS", "ass")] {
+            let track = |id, title| json!({"id":id,"type":"subtitles","properties":{"uid":100+id,"codec_id":codec_id,"language":"eng","track_name":title,"default_track":false}});
+            let stream = |index, title| json!({"index":index,"codec_type":"subtitle","codec_name":name,"tags":{"language":"eng","title":title},"disposition":{"default":0}});
+            let (m, f) = roots(
+                json!([track(0, "Alpha"), track(1, "Beta")]),
+                json!([stream(8, "Beta"), stream(9, "Alpha")]),
+            );
+            let inv = observe(&m, &f);
+            assert_eq!(inv.blockers, []);
+            assert_eq!(inv.tracks[0].mapping, unique(9, 1));
+            assert_eq!(inv.tracks[1].mapping, unique(8, 0));
+
+            // Repeated nonempty titles and identical flags are not identity.
+            let (same_m, same_f) = roots(
+                json!([track(0, "Alpha"), track(1, "Alpha")]),
+                json!([stream(8, "Alpha"), stream(9, "Alpha")]),
+            );
+            let repeated = observe(&same_m, &same_f);
+            let both = Mapping::Ambiguous {
+                global_indices: vec![8, 9],
+            };
+            assert!(repeated.tracks.iter().all(|t| t.mapping == both));
+
+            // A missing title on either side keeps a competing edge. Do not
+            // prefer the exact title on the other edge, even if it is nonempty.
+            for (mk_missing, ff_missing) in [(true, false), (false, true), (true, true)] {
+                let (mut m, mut f) = (m.clone(), f.clone());
+                if mk_missing {
+                    m["tracks"][1]["properties"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("track_name");
+                }
+                if ff_missing {
+                    f["streams"][0]["tags"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("title");
+                }
+                let inv = observe(&m, &f);
+                assert!(
+                    inv.tracks
+                        .iter()
+                        .all(|t| matches!(t.mapping, Mapping::Ambiguous { .. }))
+                );
+                assert!(
+                    inv.blockers
+                        .iter()
+                        .any(|b| b.code == BlockerCode::UnprovenMapping)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn webvtt_title_and_flags_cannot_supply_a_missing_probe_codec() {
+        let (m, mut f) = roots(
+            json!([{"id":0,"type":"subtitles","properties":{"uid":2,"codec_id":"S_TEXT/WEBVTT","track_name":"Alpha","default_track":false}}]),
+            json!([{"index":8,"codec_type":"subtitle","tags":{"title":"Alpha"},"disposition":{"default":0}}]),
+        );
+        let inv = observe(&m, &f);
+        assert_eq!(inv.tracks[0].mapping, Mapping::Missing);
+        assert!(has(
+            &inv,
+            BlockerCode::MissingEvidence,
+            "ffprobe.streams[0].codec_name"
+        ));
+        f["streams"][0]["codec_name"] = json!("webvtt");
+        let inv = observe(&m, &f);
+        assert_eq!(inv.blockers, []);
+        assert_eq!(inv.tracks[0].mapping, unique(8, 0));
+    }
+
+    #[test]
     fn unresolved_candidate_prevents_false_uniqueness() {
         let (mut m, f) = roots(json!([audio(0, 41), audio(1, 42)]), json!([opus(0)]));
         m["tracks"][1]["properties"]["codec_id"] = json!("A_FUTURE");
@@ -1478,6 +1569,166 @@ mod tests {
             "ffprobe.streams[0].disposition"
         ));
     }
+    fn bt709_hevc() -> (Value, Value) {
+        roots(
+            json!([{"id":3,"type":"video","properties":{"uid":42,"codec_id":"V_MPEGH/ISO/HEVC","pixel_dimensions":"64x64","language":"zxx","color_matrix_coefficients":1,"color_primaries":1,"color_transfer_characteristics":1,"color_range":1}}]),
+            json!([{"index":8,"codec_type":"video","codec_name":"hevc","width":64,"height":64,"disposition":{"attached_pic":0},"tags":{"language":"zxx"},"color_space":"bt709","color_primaries":"bt709","color_transfer":"bt709","color_range":"tv"}]),
+        )
+    }
+
+    #[test]
+    fn video_zxx_requires_explicit_agreement_without_waiving_other_checks() {
+        let (m, f) = bt709_hevc();
+        let agreed = observe(&m, &f);
+        assert_eq!(agreed.tracks[0].mapping, unique(8, 0));
+        assert_eq!(agreed.blockers, []);
+        for (mk, ff) in [
+            ("zxx", "und"),
+            ("und", "zxx"),
+            ("zxx", "eng"),
+            ("eng", "zxx"),
+            ("zxx", ""),
+            ("", "zxx"),
+        ] {
+            let (mut m, mut f) = (m.clone(), f.clone());
+            for (obj, lang) in [
+                (&mut m["tracks"][0]["properties"], mk),
+                (&mut f["streams"][0]["tags"], ff),
+            ] {
+                if lang.is_empty() {
+                    obj.as_object_mut().unwrap().remove("language");
+                } else {
+                    obj["language"] = json!(lang);
+                }
+            }
+            assert_eq!(
+                observe(&m, &f).tracks[0].mapping,
+                Mapping::Missing,
+                "{mk}/{ff}"
+            );
+        }
+        let mut m = m;
+        m["tracks"][0]["properties"]["language_ietf"] = json!("en");
+        assert_eq!(observe(&m, &f).tracks[0].mapping, Mapping::Missing);
+        m["tracks"][0]["properties"]["language_ietf"] = json!("ZxX");
+        let mut f = f;
+        f["streams"][0]["color_transfer"] = json!("smpte2084");
+        assert_eq!(observe(&m, &f).tracks[0].mapping, Mapping::Conflict);
+    }
+
+    #[test]
+    fn video_zxx_ascii_case_preserves_the_original_declarations() {
+        for (mk, ff, ietf) in [
+            ("zxx", "zxx", Some("ZXX")),
+            ("ZxX", "zxx", None),
+            ("zxx", "zXX", None),
+            ("zxX", "ZXX", Some("ZxX")),
+        ] {
+            let (mut m, mut f) = bt709_hevc();
+            let props = &mut m["tracks"][0]["properties"];
+            props["language"] = json!(mk);
+            if let Some(tag) = ietf {
+                props["language_ietf"] = json!(tag);
+            }
+            f["streams"][0]["tags"]["language"] = json!(ff);
+            let inv = observe(&m, &f);
+            assert_eq!(inv.tracks[0].mapping, unique(8, 0), "{mk}/{ff}/{ietf:?}");
+            assert!(inv.blockers.is_empty());
+            let stored = &inv.tracks[0].mkvmerge.0["properties"];
+            assert_eq!(stored["language"], mk);
+            assert_eq!(
+                stored.get("language_ietf"),
+                m["tracks"][0]["properties"].get("language_ietf")
+            );
+            assert_eq!(inv.streams[0].ffprobe.0["tags"]["language"], ff);
+        }
+    }
+
+    #[test]
+    fn video_zxx_ascii_case_cannot_bypass_corroboration() {
+        for (mk, ff, ietf) in [
+            (None, Some("ZXX"), None),
+            (Some("ZxX"), None, None),
+            (None, Some("zXX"), Some("ZXX")),
+            (Some("ZxX"), None, Some("zxx")),
+            (None, None, Some("ZXX")),
+            (Some("ZXX"), Some("eng"), None),
+            (Some("und"), Some("zXx"), None),
+            (Some("ZxX"), Some("zXX"), Some("en")),
+            (Some("ZxX"), Some("zXX"), Some("zXx-US")),
+            (Some("ZxX-US"), Some("zXX"), Some("ZXX")),
+            (Some("ZxX"), Some("zXX-US"), Some("ZXX")),
+            (Some("ZxX-US"), Some("zXX-US"), None),
+        ] {
+            let (mut m, mut f) = bt709_hevc();
+            for (obj, tag) in [
+                (&mut m["tracks"][0]["properties"], mk),
+                (&mut f["streams"][0]["tags"], ff),
+            ] {
+                if let Some(tag) = tag {
+                    obj["language"] = json!(tag);
+                } else {
+                    obj.as_object_mut().unwrap().remove("language");
+                }
+            }
+            if let Some(tag) = ietf {
+                m["tracks"][0]["properties"]["language_ietf"] = json!(tag);
+            }
+            let inv = observe(&m, &f);
+            assert_eq!(
+                inv.tracks[0].mapping,
+                Mapping::Missing,
+                "{mk:?}/{ff:?}/{ietf:?}"
+            );
+            assert!(!inv.blockers.is_empty());
+        }
+    }
+
+    #[test]
+    fn zxx_does_not_become_a_language_or_a_general_metadata_match() {
+        assert_eq!(language_compatible("zxx", "zxx"), None);
+        for (ty, ff_type, codec_id, codec_name) in [
+            ("audio", "audio", "A_OPUS", "opus"),
+            ("subtitles", "subtitle", "S_TEXT/UTF8", "subrip"),
+        ] {
+            let (m, f) = roots(
+                json!([{"id":1,"type":ty,"properties":{"uid":42,"codec_id":codec_id,"language":"ZxX"}}]),
+                json!([{"index":8,"codec_type":ff_type,"codec_name":codec_name,"tags":{"language":"zXX"}}]),
+            );
+            assert_eq!(observe(&m, &f).tracks[0].mapping, Mapping::Missing);
+        }
+    }
+
+    #[test]
+    fn video_zxx_agreement_cannot_win_a_contested_edge_in_either_direction() {
+        let (mut m, mut f) = bt709_hevc();
+        m["tracks"][0]["properties"]["language"] = json!("zXx");
+        f["streams"][0]["tags"]["language"] = json!("ZXX");
+        let mut rival = m["tracks"][0].clone();
+        rival["id"] = json!(4);
+        rival["properties"]["uid"] = json!(43);
+        rival["properties"]["language"] = json!("und");
+        m["tracks"].as_array_mut().unwrap().push(rival);
+        assert_eq!(
+            observe(&m, &f).tracks[0].mapping,
+            Mapping::Ambiguous {
+                global_indices: vec![8]
+            }
+        );
+        m["tracks"].as_array_mut().unwrap().pop();
+        m["tracks"][0]["properties"]["language_ietf"] = json!("ZxX");
+        let mut rival = f["streams"][0].clone();
+        rival["index"] = json!(10);
+        rival["tags"].as_object_mut().unwrap().remove("language");
+        f["streams"].as_array_mut().unwrap().push(rival);
+        assert_eq!(
+            observe(&m, &f).tracks[0].mapping,
+            Mapping::Ambiguous {
+                global_indices: vec![8, 10]
+            }
+        );
+    }
+
     #[test]
     fn colour_and_chapter_discrepancies_are_not_preservation_proofs() {
         let (mut m, mut f) = roots(
