@@ -14,6 +14,9 @@ use apsis_engine::{
 #[path = "copy_trial_joint_corruption.rs"]
 mod corruption;
 
+#[path = "copy_trial_joint_guards.rs"]
+mod guards;
+
 const CONFIG: &[u8] = b"policy_version=1\n[libraries]\nmovies='lab'\n[profiles.lab]\nnormalize_audio_metadata=true\naudio_title='style'\nprefer_original_audio=false\n[naming.languages]\nja='Japanese'\n[templates.style]\nscope='audio'\ntext='{language}'";
 fn independently_confirm(src: &PinnedFixture<'_>) -> (TrackUid, AudioMetadataTarget) {
     let rows = read_tracks(&src.file, &src.source).unwrap();
@@ -52,24 +55,6 @@ fn independently_confirm(src: &PinnedFixture<'_>) -> (TrackUid, AudioMetadataTar
 #[ignore = "synthetic private CPU trial; requires the pinned tools, procfs and namespaces"]
 async fn combined_edit_and_full_verification() {
     let fixture = joint::OwnedFixture::new().await;
-    fabricate_with(
-        &fd_path(&fixture.space().dir),
-        Tool::FixtureAudio,
-        &[
-            "-nostdin",
-            "-v",
-            "error",
-            "-xerror",
-            "-i",
-            "fixture.mkv",
-            "-threads",
-            "1",
-            "-f",
-            "null",
-            "-",
-        ],
-    )
-    .await;
     let src = ok(fixture.pin());
     let digest = hash(&src.file);
     let (uid, target) = independently_confirm(&src);
@@ -83,6 +68,29 @@ async fn combined_edit_and_full_verification() {
         retained_in_order: &[uid],
         target: &target,
     };
+    confirmation.preflight(&src.file, &p).unwrap();
+    ok(src.check());
+    let mut decode = Command::new(ok(Tool::FixtureAudio.path()));
+    decode
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-xerror",
+            "-i",
+            "/proc/self/fd/0",
+            "-threads",
+            "1",
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdin(src.file.try_clone().unwrap())
+        .current_dir("/")
+        .env_clear();
+    assert_eq!(ok(probe::capture(decode, Some(0)).await).0.len(), 0);
+    confirmation.preflight(&src.file, &p).unwrap();
+    ok(src.check());
     let result = joint::exercise(&src, &p, confirmation).await;
     assert_eq!(hash(&src.file), digest);
     ok(src.check());
@@ -108,6 +116,15 @@ async fn stale_and_incomplete_confirmations_never_admitted() {
         language: Some("jpn".into()),
         language_ietf: Some("ja".into()),
     };
+    let keep = [uid];
+    let confirmed = Confirmation {
+        source: &src.source,
+        revision: LAB_REVISION,
+        library: &lib,
+        retained_in_order: &keep,
+        target: &target,
+    };
+    confirmed.preflight(&src.file, &p).unwrap();
     assert!(matches!(
         DisposableCopyTrial::authorize(
             &ok(src.observe().await),
@@ -131,7 +148,6 @@ async fn stale_and_incomplete_confirmations_never_admitted() {
     assert_eq!(legacy_result, Err(metadata::Veto::Policy));
     let mut stale = src.source.clone();
     stale.ctime_ns += 1;
-    let keep = [uid];
     let mut over = src.source.clone();
     over.size = MAX_LAB_BYTES + 1;
     let mut zero = src.source.clone();
@@ -139,10 +155,7 @@ async fn stale_and_incomplete_confirmations_never_admitted() {
     for id in [&over, &zero] {
         let c = Confirmation {
             source: id,
-            revision: LAB_REVISION,
-            library: &lib,
-            retained_in_order: &keep,
-            target: &target,
+            ..confirmed
         };
         assert!(matches!(
             joint::admit(&src, &p, c).await,
@@ -163,9 +176,8 @@ async fn stale_and_incomplete_confirmations_never_admitted() {
         let c = Confirmation {
             source: id,
             revision: rev,
-            library: &lib,
             retained_in_order: order,
-            target: &target,
+            ..confirmed
         };
         assert!(joint::admit(&src, &p, c).await.is_err());
     }

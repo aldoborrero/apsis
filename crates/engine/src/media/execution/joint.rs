@@ -1,5 +1,8 @@
 //! Opt-in synthetic trial. No editor, serialized plan, path, output or installation API.
-use std::{fs::File, os::unix::fs::FileExt};
+use std::{
+    fs::File,
+    os::unix::fs::{FileExt, MetadataExt},
+};
 
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use sha2::{Digest, Sha256};
@@ -22,6 +25,7 @@ use crate::{
 pub const LAB_REVISION: &str = "f84ede12bd695356449ab4067b4bad24893f8603e860fbb91262ea418922739d";
 
 /// The caller confirms the complete target (not a sparse edit or tool arguments).
+#[derive(Clone, Copy)]
 pub struct Confirmation<'a> {
     pub source: &'a SourceIdentity,
     pub revision: &'a str,
@@ -65,9 +69,14 @@ fn lab_size_boundaries_without_allocating_media() {
 
 fn bounded_ro(file: &File, id: &SourceIdentity, side: Side) -> Result<()> {
     let flags = fcntl(file, FcntlArg::F_GETFL).map_err(|_| NotProven::SourceMismatch)?;
-    if flags & OFlag::O_ACCMODE.bits() != OFlag::O_RDONLY.bits() {
+    if flags & (OFlag::O_ACCMODE | OFlag::O_PATH).bits() != OFlag::O_RDONLY.bits() {
         return Err(NotProven::SourceMismatch);
     }
+    let stat = file.metadata().map_err(|_| NotProven::SourceMismatch)?;
+    if matches!(side, Side::Anonymous) && stat.mode() & 0o7777 != 0o600 {
+        return Err(NotProven::SourceMismatch);
+    }
+    check_size(stat.len())?;
     check_size(id.size)?;
     stable(file, id, side)
 }
@@ -90,6 +99,40 @@ fn source_hash(file: &File, id: &SourceIdentity) -> Result<[u8; 32]> {
 }
 
 impl Confirmation<'_> {
+    fn check_target(&self, policy: &CompiledPolicy) -> Result<()> {
+        if self.revision != LAB_REVISION
+            || policy.revision() != LAB_REVISION
+            || self.library.as_str() != "movies"
+            || self.target.name != "Japanese"
+            || self.target.language.bibliographic != "jpn"
+            || self.target.language.bcp47 != "ja"
+            || self.retained_in_order != [self.target.uid]
+        {
+            return Err(NotProven::InvalidEdits);
+        }
+        Ok(())
+    }
+
+    /// Check the full confirmation against the bounded source without starting a tool.
+    pub fn preflight(&self, file: &File, policy: &CompiledPolicy) -> Result<()> {
+        bounded_ro(file, self.source, Side::Source)?;
+        self.check_target(policy)?;
+        let obs = read_for_role(file, self.source, Side::Source)?;
+        let entry = obs
+            .entries
+            .get(&self.target.uid)
+            .ok_or(NotProven::InvalidEdits)?;
+        if obs.entries.len() != 1
+            || entry.fields.text_padded
+            || entry.fields.name.is_some()
+            || entry.fields.language_bcp47.is_some()
+            || entry.fields.language.as_ref() != Some(&self.target.language.bibliographic)
+        {
+            return Err(NotProven::InvalidEdits);
+        }
+        Ok(())
+    }
+
     fn project(
         &self,
         file: &File,
@@ -102,14 +145,9 @@ impl Confirmation<'_> {
         let id = &inv.source;
         let target = self.target;
         bounded_ro(file, id, side)?;
+        self.check_target(policy)?;
         if mk.source != id
             || ff.source != id
-            || self.revision != LAB_REVISION
-            || policy.revision() != LAB_REVISION
-            || self.library.as_str() != "movies"
-            || self.target.name != "Japanese"
-            || self.target.language.bibliographic != "jpn"
-            || self.target.language.bcp47 != "ja"
             || inv.tracks.len() != 1
             || inv.streams.len() != 1
             || inv.streams[0].ffprobe.0["codec_name"] != "flac"
@@ -210,12 +248,9 @@ impl<'a> JointTrial<'a> {
         policy: &'a CompiledPolicy,
         confirmation: Confirmation<'a>,
     ) -> Result<Self> {
-        bounded_ro(file, confirmation.source, Side::Source)?;
+        confirmation.preflight(file, policy)?;
         if mk.source != confirmation.source || ff.source != confirmation.source {
             return Err(NotProven::SourceMismatch);
-        }
-        if policy.revision() != LAB_REVISION || confirmation.revision != LAB_REVISION {
-            return Err(NotProven::InvalidEdits);
         }
         let inv = inventory::build_inventory(mk, ff).map_err(|_| NotProven::InventoryBlocked)?;
         let edit = confirmation
@@ -243,14 +278,31 @@ impl<'a> JointTrial<'a> {
         bounded_ro(self.file, self.source(), Side::Source)
     }
 
+    /// Require the very RO source descriptor borrowed at admission.
+    pub fn check_source_witness(&self, file: &File, id: &SourceIdentity) -> Result<()> {
+        if !std::ptr::eq(file, self.file) || self.source() != id {
+            return Err(NotProven::SourceMismatch);
+        }
+        self.check_source()
+    }
+
+    /// Match the proposed anonymous witness to its current stat and to this trial.
+    pub fn check_candidate(&self, copy: &File, id: &SourceIdentity) -> Result<()> {
+        self.check_source()?;
+        bounded_ro(copy, id, Side::Anonymous)?;
+        if (id.device, id.inode) == (self.source().device, self.source().inode) {
+            return Err(NotProven::SourceMismatch);
+        }
+        Ok(())
+    }
+
     /// Check a fresh RO capture of the independent, anonymous candidate. Neither a
     /// successful editor exit nor a satisfied plan substitutes for the byte proof.
     pub fn verify(&self, copy: &File, mk: Capture<'_>, ff: Capture<'_>) -> Result<()> {
-        self.check_source()?;
         let id = mk.source;
-        bounded_ro(copy, id, Side::Anonymous)?;
+        self.check_candidate(copy, id)?;
         let source = self.source();
-        if id != ff.source || (id.device, id.inode) == (source.device, source.inode) {
+        if id != ff.source {
             return Err(NotProven::SourceMismatch);
         }
         let after = preservation::manifest(

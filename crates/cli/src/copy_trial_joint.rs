@@ -9,13 +9,23 @@ pub(super) struct OwnedFixture(Synthetic);
 pub(super) struct Source<'a>(PinnedFixture<'a>);
 impl OwnedFixture {
     pub(super) async fn new() -> Self {
-        Self(fabricate(FixtureShape::LegacyLanguage).await)
+        Self(
+            fabricate_with_cap(
+                FixtureShape::LegacyLanguage,
+                apsis_engine::media::execution::joint::MAX_LAB_BYTES,
+            )
+            .await,
+        )
     }
     pub(super) fn space(&self) -> &PrivateDir {
         &self.0.0
     }
     pub(super) fn pin(&self) -> Result<Source<'_>, Error> {
-        Ok(Source(PinnedFixture::open(self.space())?))
+        let pin = PinnedFixture::open(self.space())?;
+        if !(1..=apsis_engine::media::execution::joint::MAX_LAB_BYTES).contains(&pin.source.size) {
+            return Err(Error::Input);
+        }
+        Ok(Source(pin))
     }
 }
 impl<'a> std::ops::Deref for Source<'a> {
@@ -47,10 +57,15 @@ pub(super) async fn admit<'a>(
     policy: &'a CompiledPolicy,
     confirmation: Confirmation<'a>,
 ) -> Result<Authorized<'a>, NotProven> {
-    observe_pinned(
+    let check = || {
+        src.check().map_err(|_| NotProven::SourceMismatch)?;
+        confirmation.preflight(&src.file, policy)
+    };
+    check()?;
+    let admitted = observe_pinned(
         &src.file,
         &src.source,
-        || src.check(),
+        || check().map_err(|_| Error::SourceChanged),
         |mk, ff| {
             Ok(JointTrial::authorize(
                 &src.file,
@@ -61,9 +76,11 @@ pub(super) async fn admit<'a>(
             ))
         },
     )
-    .await
-    .map_err(|_| NotProven::InventoryBlocked)?
-    .map(|t| Authorized(t, false))
+    .await;
+    check()?;
+    admitted
+        .map_err(|_| NotProven::InventoryBlocked)?
+        .map(|t| Authorized(t, false))
 }
 
 pub(super) async fn verify(
@@ -72,20 +89,34 @@ pub(super) async fn verify(
     ro: &File,
     id: &SourceIdentity,
 ) -> Result<(), NotProven> {
-    let check = || {
-        src.check()?;
-        let m = ro.metadata().map_err(|_| Error::SourceChanged)?;
-        if m.nlink() != 0 || identity(&m) != *id {
-            return Err(Error::SourceChanged);
+    let witness = Witness::Candidate(ro, id);
+    let check = || witness.check(src, trial);
+    check()?;
+    let verified = observe_pinned(
+        ro,
+        id,
+        || check().map_err(|_| Error::SourceChanged),
+        |mk, ff| Ok(trial.verify(ro, mk, ff)),
+    )
+    .await;
+    check()?;
+    verified.map_err(|_| NotProven::InventoryBlocked)?
+}
+
+pub(super) enum Witness<'a> {
+    Source,
+    Candidate(&'a File, &'a SourceIdentity),
+}
+
+impl Witness<'_> {
+    pub(super) fn check(&self, src: &Source<'_>, trial: &JointTrial<'_>) -> Result<(), NotProven> {
+        src.check().map_err(|_| NotProven::SourceMismatch)?;
+        trial.check_source_witness(&src.file, &src.source)?;
+        match self {
+            Self::Source => Ok(()),
+            Self::Candidate(ro, id) => trial.check_candidate(ro, id),
         }
-        Ok(())
-    };
-    check().map_err(|_| NotProven::SourceMismatch)?;
-    let verified = observe_pinned(ro, id, check, |mk, ff| Ok(trial.verify(ro, mk, ff)))
-        .await
-        .map_err(|_| NotProven::InventoryBlocked)?;
-    check().map_err(|_| NotProven::SourceMismatch)?;
-    verified
+    }
 }
 
 /// Independent observation for this 100 ms fixture: every demuxed packet,
@@ -102,15 +133,24 @@ pub(super) struct Packet {
     data_hash: String,
 }
 
-pub(super) async fn packets(file: &File) -> Result<Vec<Packet>, NotProven> {
+pub(super) async fn packets(
+    src: &Source<'_>,
+    trial: &JointTrial<'_>,
+    witness: Witness<'_>,
+) -> Result<Vec<Packet>, NotProven> {
     #[derive(serde::Deserialize)]
     struct Report {
         packets: Vec<Packet>,
     }
+    witness.check(src, trial)?;
+    let file = match witness {
+        Witness::Source => &src.file,
+        Witness::Candidate(ro, _) => ro,
+    };
     let path = Tool::PacketProbe
         .path()
         .map_err(|_| NotProven::NoContentEvidence)?;
-    let (bytes, _) = crate::media::capture(
+    let captured = crate::media::capture(
         path.to_str().ok_or(NotProven::NoContentEvidence)?,
         &[
             "-v",
@@ -131,8 +171,9 @@ pub(super) async fn packets(file: &File) -> Result<Vec<Packet>, NotProven> {
         file,
         0,
     )
-    .await
-    .map_err(|_| NotProven::NoContentEvidence)?;
+    .await;
+    witness.check(src, trial)?;
+    let (bytes, _) = captured.map_err(|_| NotProven::NoContentEvidence)?;
     if bytes.len() > 16384 {
         return Err(NotProven::Limit);
     }
@@ -159,7 +200,7 @@ pub(super) async fn exercise(
     confirmation: Confirmation<'_>,
 ) -> Result<(), NotProven> {
     let mut trial = admit(src, policy, confirmation).await?;
-    let expected_packets = packets(&src.file).await?;
+    let expected_packets = packets(src, &trial, Witness::Source).await?;
     let copy = IndependentCopy::from_fixture(src).map_err(|_| NotProven::NoContentEvidence)?;
     src.check().map_err(|_| NotProven::SourceMismatch)?;
     let edited = copy.apply(EditPermit::Joint(&mut trial)).await;
@@ -167,7 +208,7 @@ pub(super) async fn exercise(
     let ro = edited.map_err(|_| NotProven::NoContentEvidence)?;
     let id = identity(&ro.metadata().map_err(|_| NotProven::SourceMismatch)?);
     verify(src, &trial, &ro, &id).await?;
-    let actual_packets = packets(&ro).await?;
+    let actual_packets = packets(src, &trial, Witness::Candidate(&ro, &id)).await?;
     if expected_packets != actual_packets {
         return Err(NotProven::ContentDifference);
     }

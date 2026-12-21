@@ -53,9 +53,9 @@ async fn synthetic() -> Synthetic {
 }
 
 // Fixture fabrication only. The trial writer has no transcoder or muxer.
-async fn fabricate_with(dir: &std::path::Path, tool: Tool, args: &[&str]) {
+async fn fabricate_bounded(dir: &std::path::Path, tool: Tool, args: &[&str], cap: u64) {
     let mut cmd = Command::new(ok(Tool::Limit.path()));
-    cmd.args(["--core=0:0", "--fsize=16777216:16777216", "--"])
+    cmd.args(["--core=0:0", &format!("--fsize={cap}:{cap}"), "--"])
         .arg(ok(tool.path()))
         .current_dir(dir)
         .args(args)
@@ -67,9 +67,14 @@ async fn fabricate_with(dir: &std::path::Path, tool: Tool, args: &[&str]) {
 }
 
 async fn fabricate(shape: FixtureShape) -> Synthetic {
+    fabricate_with_cap(shape, 16 << 20).await
+}
+
+async fn fabricate_with_cap(shape: FixtureShape, cap: u64) -> Synthetic {
+    assert!((1..=16 << 20).contains(&cap));
     let fixture = Synthetic(PrivateDir::new().unwrap());
     let dir = fd_path(&fixture.0.dir);
-    fabricate_with(
+    fabricate_bounded(
         &dir,
         Tool::FixtureAudio,
         &[
@@ -86,6 +91,7 @@ async fn fabricate(shape: FixtureShape) -> Synthetic {
             "1",
             "tone.flac",
         ],
+        cap,
     )
     .await;
     let mut args = vec!["--quiet", "-o", "fixture.mkv"];
@@ -153,7 +159,7 @@ async fn fabricate(shape: FixtureShape) -> Synthetic {
             "other.srt",
         ]);
     }
-    fabricate_with(&dir, Tool::Muxer, &args).await;
+    fabricate_bounded(&dir, Tool::Muxer, &args, cap).await;
     fixture
 }
 

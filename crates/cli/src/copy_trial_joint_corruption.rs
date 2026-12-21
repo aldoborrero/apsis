@@ -43,14 +43,27 @@ async fn reject_writable(
         .write(true)
         .open(fd_path(ro))
         .unwrap();
+    let witness = joint::Witness::Candidate(ro, id);
     let rejected = ok(observe_pinned(
         ro,
         id,
-        || src.check(),
+        || witness.check(src, trial).map_err(|_| Error::SourceChanged),
         |mk, ff| Ok(trial.verify(&writable, mk, ff)),
     )
     .await);
     assert_eq!(rejected, Err(NotProven::SourceMismatch));
+}
+
+// Independent wire sentinels for this muxer's exact TrackEntry encodings.
+fn guard_bytes(old: &[u8], new: &[u8]) -> usize {
+    for flag in [0xab, 0xac, 0xad, 0xaf] {
+        let sentinel = [0x55, flag, 0x81, 0];
+        unique(old, &sentinel);
+        unique(new, &sentinel);
+    }
+    let iso = b"\x22\xb5\x9c\x83jpn";
+    unique(old, iso);
+    unique(new, iso)
 }
 
 #[tokio::test]
@@ -92,17 +105,16 @@ async fn corruption_staleness_and_cleanup() {
     reject_writable(&src, &trial, &ro, &id).await;
     let old = bytes(&src.file);
     let new = bytes(&ro);
-    // Independent wire sentinels for this muxer's exact TrackEntry encodings.
-    let iso = b"\x22\xb5\x9c\x83jpn";
-    let iso_at = unique(&new, iso);
-    unique(&old, iso);
-    for flag in [0xab, 0xac, 0xad, 0xaf] {
-        let sentinel = [0x55, flag, 0x81, 0];
-        unique(&old, &sentinel);
-        unique(&new, &sentinel);
-    }
-    let packets = joint::packets(&src.file).await.unwrap();
-    assert!(packets == joint::packets(&ro).await.unwrap());
+    let iso_at = guard_bytes(&old, &new);
+    let packets = joint::packets(&src, &trial, joint::Witness::Source)
+        .await
+        .unwrap();
+    assert!(
+        packets
+            == joint::packets(&src, &trial, joint::Witness::Candidate(&ro, &id))
+                .await
+                .unwrap()
+    );
     let last_size = packets.last().unwrap().size.parse::<usize>().unwrap();
     let elementary = bytes(&File::open(fd_path(&fixture.space().dir).join("tone.flac")).unwrap());
     let frame = &elementary[elementary.len() - last_size..];
@@ -119,7 +131,12 @@ async fn corruption_staleness_and_cleanup() {
         Err(NotProven::SourceMismatch)
     );
     let damaged = identity(&ro.metadata().unwrap());
-    assert!(packets != joint::packets(&ro).await.unwrap());
+    assert!(
+        packets
+            != joint::packets(&src, &trial, joint::Witness::Candidate(&ro, &damaged))
+                .await
+                .unwrap()
+    );
     assert_eq!(
         joint::verify(&src, &trial, &ro, &damaged).await,
         Err(NotProven::ContentDifference)

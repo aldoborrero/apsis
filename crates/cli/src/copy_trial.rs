@@ -227,6 +227,38 @@ impl IndependentCopy {
     }
 
     async fn apply(self, permit: EditPermit<'_, '_>) -> Result<File, Error> {
+        if let EditPermit::Joint(t) = permit {
+            return match self
+                .apply_joint_until(t, |_| std::future::pending())
+                .await?
+            {
+                joint_editor::Exit::Edited(ro) => Ok(ro),
+                joint_editor::Exit::Cancelled => Err(Error::Internal),
+            };
+        }
+        let (command, _options, output_cap) = self.prepare(permit)?;
+        let (out, _) = probe::capture(command, Some(0)).await?;
+        if !out.is_empty() {
+            return Err(Error::MediaFailed);
+        }
+        self.reopen_after_edit(output_cap)
+    }
+
+    async fn apply_joint_until<F: Future<Output = ()>>(
+        self,
+        permit: &mut tests::joint::Authorized<'_>,
+        cancel: impl FnOnce(u32) -> F,
+    ) -> Result<joint_editor::Exit, Error> {
+        let (command, _options, cap) = self.prepare(EditPermit::Joint(permit))?;
+        match joint_editor::run(command, cancel).await? {
+            joint_editor::Completion::Reaped => {
+                self.reopen_after_edit(cap).map(joint_editor::Exit::Edited)
+            }
+            joint_editor::Completion::CancelledAndReaped => Ok(joint_editor::Exit::Cancelled),
+        }
+    }
+
+    fn prepare(&self, permit: EditPermit<'_, '_>) -> Result<(Command, File, u64), Error> {
         let (source, edits, joint) = match permit {
             EditPermit::Fixed(t) => (t.source(), t.edits(), false),
             EditPermit::Joint(t) => {
@@ -306,10 +338,12 @@ impl IndependentCopy {
             .env("TMPDIR", "/dev/null")
             .env("HOME", "/dev/null")
             .env("XDG_CONFIG_HOME", "/dev/null");
-        // Same pipe ceilings, direct-child kill/reap and 30s deadline as probes.
-        let (out, _) = probe::capture(command, Some(0)).await?;
+        Ok((command, args, output_cap))
+    }
+
+    fn reopen_after_edit(self, output_cap: u64) -> Result<File, Error> {
         let m = self.0.metadata().map_err(|_| Error::Internal)?;
-        if !out.is_empty() || m.nlink() != 0 || !(1..=output_cap).contains(&m.len()) {
+        if m.nlink() != 0 || !(1..=output_cap).contains(&m.len()) {
             return Err(Error::MediaFailed);
         }
         let ro = File::open(fd_path(&self.0)).map_err(|_| Error::Internal)?;
@@ -499,6 +533,9 @@ async fn edit_authorized(
         before: preservation::manifest(inventory),
     })))
 }
+
+#[path = "copy_trial_joint_editor.rs"]
+mod joint_editor;
 
 #[path = "copy_trial_encoding.rs"]
 mod encoding;
