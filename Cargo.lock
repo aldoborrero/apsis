@@ -60,6 +60,7 @@ name = "apsis-cli"
 version = "0.0.0"
 dependencies = [
  "apsis-engine",
+ "libc",
  "serde",
  "serde_json",
  "tokio",
@@ -115,9 +116,13 @@ name = "apsis-engine"
 version = "0.0.0"
 dependencies = [
  "cel",
+ "icu_normalizer",
+ "nix",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.20",
+ "toml 0.8.23",
 ]
 
 [[package]]

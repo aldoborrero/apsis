@@ -1,0 +1,13 @@
+{
+    "author": "aldoborrero",
+    "compatibility": [2],
+    "description": "Private synthetic host simulation of the read-only Apsis policy plan hooks. Not for installation.",
+    "id": "apsis_policy_plan_lab",
+    "name": "Apsis Policy Plan (local lab only)",
+    "priorities": {
+        "on_library_management_file_test": 5,
+        "on_worker_process": 5
+    },
+    "tags": "laboratory,simulation",
+    "version": "0.1.0"
+}

@@ -1,0 +1,31 @@
+[package]
+name = "apsis-engine"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "apsis transcode planner and ffmpeg command builder (port of pyflows _engine)"
+
+[features]
+# Optional helper that shells out to ffprobe; the core is pure (parses JSON).
+probe-exec = []
+# Only the CLI's Linux synthetic test harness opts in; contains no editor.
+disposable-joint-lab = ["dep:nix"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.31.3", optional = true, features = ["fs"] }
+
+[dependencies]
+icu_normalizer = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10.9"
+thiserror = "2"
+toml = { version = "0.8.23", default-features = false, features = ["parse"] }
+# CEL profile-rule overrides (US2). The clarkmcc/cel-rust project, renamed from
+# `cel-interpreter` (≤0.10) to `cel` — a pure, side-effect-free expression evaluator.
+cel = { version = "0.14", features = ["json"] }
+# garde (profile validation) is added in the Foundational phase with config.rs.
+
+[lints]
+workspace = true

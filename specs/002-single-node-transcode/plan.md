@@ -94,17 +94,17 @@ specs/002-single-node-transcode/
 
 ```text
 crates/
-├── apsis-engine/         # spec 001 — DONE (plan + ffmpeg command builder). Consumed as-is.
-├── apsis-common/         # shared: config (figment/garde), Job/StateEntry/Result schemas,
+├── engine/         # spec 001 — DONE (plan + ffmpeg command builder). Consumed as-is.
+├── common/         # shared: config (figment/garde), Job/StateEntry/Result schemas,
 │                         #   subjects+bucket constants, JetStream setup (stream/KV/consumer),
 │                         #   the Queue/StateStore traits + their NATS impls, path_map, ids.
-├── apsis-coordinator/    # bin: reconcile loop
+├── coordinator/    # bin: reconcile loop
 │   src/
 │   ├── main.rs           #   figment config load → fail-fast (FR-012); wire NATS; run loop
 │   ├── discover.rs       #   inotify (notify) ⊎ periodic walk; is_video filter; debounce (FR-001/002)
 │   ├── profile_match.rs  #   longest-matching library path → profile (FR-003)
 │   └── reconcile.rs      #   version cache gate → engine.plan → KV CAS + publish job (FR-004/005)
-└── apsis-worker/         # bin: consumer + execution
+└── worker/         # bin: consumer + execution
     src/
     ├── main.rs           #   config; subscribe pull consumer; Semaphore bound (FR-010)
     ├── run.rs            #   build cmd from plan (engine Backend); tokio::process; -progress parse
