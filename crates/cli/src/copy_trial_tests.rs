@@ -12,6 +12,12 @@ use super::*;
 #[path = "copy_trial_metadata_tests.rs"]
 mod configured;
 
+#[path = "copy_trial_joint.rs"]
+pub(super) mod joint;
+
+#[path = "copy_trial_joint_tests.rs"]
+mod joint_lab;
+
 #[path = "copy_trial_recovery_tests.rs"]
 mod recovery;
 

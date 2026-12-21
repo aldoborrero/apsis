@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use apsis_engine::media::{
-    execution::{DisposableCopyTrial, MAX_TRIAL_BYTES, MetadataEdit},
+    execution::{DisposableCopyTrial, MAX_TRIAL_BYTES, MetadataEdit, joint::JointTrial},
     model::{Inventory, LibraryKind, Manifest, SourceIdentity},
     preservation,
     validation::{NotProven, validate_copy},
@@ -25,8 +25,10 @@ use apsis_engine::media::model::Capture;
 enum Tool {
     Editor,
     Limit,
+    Restrict,
     Muxer,
     FixtureAudio,
+    PacketProbe,
 }
 
 impl Tool {
@@ -36,7 +38,9 @@ impl Tool {
             Self::Editor => (mkv, "mkvpropedit"),
             Self::Muxer => (mkv, "mkvmerge"),
             Self::Limit => (option_env!("APSIS_TEST_UTIL_LINUX_BIN"), "prlimit"),
+            Self::Restrict => (option_env!("APSIS_TEST_UTIL_LINUX_BIN"), "setpriv"),
             Self::FixtureAudio => (option_env!("APSIS_TEST_FFMPEG_BIN"), "ffmpeg"),
+            Self::PacketProbe => (option_env!("APSIS_TEST_FFMPEG_BIN"), "ffprobe"),
         };
         let dir = Path::new(dir.ok_or(Error::Input)?);
         if !dir.is_absolute() {
@@ -170,7 +174,12 @@ fn anonymous_file(dir: PrivateDir) -> Result<File, Error> {
 
 /// Only this constructor supplies the writable object passed to the editor.
 /// `O_TMPFILE | O_EXCL` creates an inode which cannot even be linked later.
-struct IndependentCopy(File);
+struct IndependentCopy(File, SourceIdentity);
+
+enum EditPermit<'a, 'source> {
+    Fixed(&'a DisposableCopyTrial),
+    Joint(&'a mut tests::joint::Authorized<'source>),
+}
 
 impl IndependentCopy {
     fn from_fixture(src: &PinnedFixture<'_>) -> Result<Self, Error> {
@@ -210,35 +219,39 @@ impl IndependentCopy {
         if copy.metadata().map_err(|_| Error::Internal)?.len() != src.source.size {
             return Err(Error::SourceChanged);
         }
-        Ok(Self(copy))
+        Ok(Self(copy, src.source.clone()))
     }
 
     async fn edit(self, trial: &DisposableCopyTrial) -> Result<File, Error> {
+        self.apply(EditPermit::Fixed(trial)).await
+    }
+
+    async fn apply(self, permit: EditPermit<'_, '_>) -> Result<File, Error> {
+        let (source, edits, joint) = match permit {
+            EditPermit::Fixed(t) => (t.source(), t.edits(), false),
+            EditPermit::Joint(t) => {
+                let t = t.take_for_editor()?;
+                t.check_source().map_err(|_| Error::SourceChanged)?;
+                (t.source(), std::slice::from_ref(t.edit()), true)
+            }
+        };
+        if source != &self.1 {
+            return Err(Error::SourceChanged);
+        }
         // Fixed per-trial scratch budget, independent of the admission ceiling:
         // at most 1 MiB media growth plus 16 KiB for the private option record.
-        let output_cap = MAX_TRIAL_BYTES.min(trial.source().size.saturating_add(1 << 20));
-        let mut command = Command::new(Tool::Limit.path()?);
-        command
-            .args([
-                "--core=0:0",
-                &format!("--fsize={output_cap}:{output_cap}"),
-                "--",
-            ])
-            .arg(Tool::Editor.path()?)
-            .args([
-                "--command-line-charset",
-                "UTF-8",
-                "--normalize-language-ietf",
-                "off",
-                "--quiet",
-                "/proc/self/fd/0",
-            ]);
+        let ceiling = if joint {
+            apsis_engine::media::execution::joint::MAX_LAB_BYTES
+        } else {
+            MAX_TRIAL_BYTES
+        };
+        let output_cap = ceiling.min(source.size.saturating_add(1 << 20));
         // Never put selected names/UIDs in the OS-visible command line. This
         // option file is built from typed edits, never supplied by a caller.
         let mut options = Vec::new();
-        for e in trial.edits() {
+        for e in edits {
             let name = e.name.as_ref().ok_or(Error::Internal)?;
-            if e.language.is_some() || e.language_ietf.is_some() {
+            if e.language.is_some() || joint != e.language_ietf.is_some() {
                 return Err(Error::Internal);
             }
             options.extend([
@@ -247,6 +260,9 @@ impl IndependentCopy {
                 "--set".into(),
                 format!("name={name}"),
             ]);
+            if let Some(tag) = &e.language_ietf {
+                options.extend(["--set".into(), format!("language-ietf={tag}")]);
+            }
         }
         let record = serde_json::to_vec(&options).map_err(|_| Error::Internal)?;
         if record.len() > 16 << 10 {
@@ -258,11 +274,30 @@ impl IndependentCopy {
         drop(file);
         // Hold this FD until wait/reap. If procfs disallows the child's access
         // to the parent's anonymous FD, fail closed; no named or argv fallback.
-        command.arg(format!(
-            "@/proc/{}/fd/{}",
-            std::process::id(),
-            args.as_raw_fd()
-        ));
+        let opts = format!("/proc/{}/fd/{}", std::process::id(), args.as_raw_fd());
+        let mut command = Command::new(Tool::Limit.path()?);
+        command.args([
+            "--core=0:0",
+            &format!("--fsize={output_cap}:{output_cap}"),
+            "--",
+        ]);
+        let opts = if joint {
+            restrict_editor(&mut command, &opts)?;
+            "/proc/self/fd/3"
+        } else {
+            opts.as_str()
+        };
+        command
+            .arg(Tool::Editor.path()?)
+            .args([
+                "--command-line-charset",
+                "UTF-8",
+                "--normalize-language-ietf",
+                "off",
+                "--quiet",
+                "/proc/self/fd/0",
+            ])
+            .arg(format!("@{opts}"));
         command
             .stdin(self.0.try_clone().map_err(|_| Error::Internal)?)
             .current_dir("/")
@@ -288,6 +323,34 @@ impl IndependentCopy {
         }
         Ok(ro)
     }
+}
+
+// In the outer offline test namespace all host media are already absent. Inside
+// it the joint editor gets no filesystem write grant except its anonymous stdin,
+// and cannot open the private source or the build tree. No unrestricted retry.
+fn restrict_editor(cmd: &mut Command, opts: &str) -> Result<(), Error> {
+    // A fixed descriptor trampoline opens only the private option record before
+    // Landlock isolates the child from its parent. No shell interpolation of data,
+    // eval, helper left running or change of inheritance in the multithreaded parent.
+    cmd.arg("/bin/sh").args([
+        "-c",
+        "exec 3<\"$1\" || exit 1; shift; exec \"$@\"",
+        "fd-setup",
+        opts,
+    ]);
+    cmd.arg(Tool::Restrict.path()?).args([
+        "--no-new-privs",
+        "--landlock-access",
+        "fs",
+        "--landlock-rule",
+        "path-beneath:read-file,read-dir,execute:/nix/store",
+        "--landlock-rule",
+        "path-beneath:read-file,write-file,truncate:/proc/self/fd/0",
+        "--landlock-rule",
+        "path-beneath:read-file:/proc/self/fd/3",
+        "--",
+    ]);
+    Ok(())
 }
 
 enum TrialOutcome {

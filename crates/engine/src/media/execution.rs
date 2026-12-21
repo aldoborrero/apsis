@@ -1,6 +1,8 @@
 //! Authorization for a disposable metadata-edit trial, never for a library file.
 //! No command strings, deserialization, remediation, or default selection of edits.
 
+#[cfg(all(target_os = "linux", feature = "disposable-joint-lab"))]
+pub mod joint;
 mod metadata;
 pub(crate) use metadata::{AudioDeclarations, AudioSlice, JointIntent};
 pub use metadata::{AudioMetadataDelta, AudioMetadataTarget, LanguagePair};

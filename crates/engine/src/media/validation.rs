@@ -72,16 +72,7 @@ fn corroborate(inv: &Inventory, limit: SizeLimit) -> Result<()> {
     if !inv.blockers.is_empty() || inv.tracks.is_empty() {
         return Err(NotProven::InventoryBlocked);
     }
-    let mk = document(
-        &inv.mkvmerge,
-        "tracks",
-        inv.tracks.iter().map(|t| &t.mkvmerge),
-    )?;
-    let ff = document(
-        &inv.ffprobe,
-        "streams",
-        inv.streams.iter().map(|s| &s.ffprobe),
-    )?;
+    let (mk, ff) = documents(inv)?;
     let rebuilt = inventory::build_inventory(
         Capture {
             source: &inv.source,
@@ -97,6 +88,20 @@ fn corroborate(inv: &Inventory, limit: SizeLimit) -> Result<()> {
         return Err(NotProven::InventoryBlocked);
     }
     Ok(())
+}
+
+pub(super) fn documents(inv: &Inventory) -> Result<(String, String)> {
+    let mk = document(
+        &inv.mkvmerge,
+        "tracks",
+        inv.tracks.iter().map(|t| &t.mkvmerge),
+    )?;
+    let ff = document(
+        &inv.ffprobe,
+        "streams",
+        inv.streams.iter().map(|s| &s.ffprobe),
+    )?;
+    Ok((mk, ff))
 }
 
 fn index(edits: &[MetadataEdit]) -> Result<Edits<'_>> {
@@ -169,16 +174,23 @@ fn expect_edit(expected: &mut Manifest, e: &MetadataEdit) -> Result<()> {
 }
 
 #[derive(Clone, Copy)]
-enum Side {
+pub(super) enum Side {
     Source,
     Copy,
+    #[cfg(all(target_os = "linux", feature = "disposable-joint-lab"))]
+    Anonymous,
 }
 
-fn stable(file: &File, source: &SourceIdentity, side: Side) -> Result<()> {
+pub(super) fn stable(file: &File, source: &SourceIdentity, side: Side) -> Result<()> {
     let m = file.metadata().map_err(|_| NotProven::SourceMismatch)?;
     let nanos = |s: i64, ns: i64| i128::from(s) * 1_000_000_000 + i128::from(ns);
     if !m.is_file()
-        || !(m.nlink() == 1 || matches!(side, Side::Copy) && m.nlink() == 0)
+        || !match side {
+            Side::Source => m.nlink() == 1,
+            Side::Copy => m.nlink() <= 1,
+            #[cfg(all(target_os = "linux", feature = "disposable-joint-lab"))]
+            Side::Anonymous => m.nlink() == 0,
+        }
         || m.dev() != source.device
         || m.ino() != source.inode
         || m.len() != source.size

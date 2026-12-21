@@ -117,6 +117,7 @@ version = "0.0.0"
 dependencies = [
  "cel",
  "icu_normalizer",
+ "nix",
  "serde",
  "serde_json",
  "sha2",

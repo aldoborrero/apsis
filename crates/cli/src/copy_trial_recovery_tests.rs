@@ -27,7 +27,7 @@ fn assert_only_fixture_inputs(space: &PrivateDir) {
     );
 }
 
-fn has_local_fd(id: &SourceIdentity) -> bool {
+pub(super) fn has_local_fd(id: &SourceIdentity) -> bool {
     // Only this test process, and only the inode we already hold/just dropped.
     fs::read_dir("/proc/self/fd").unwrap().any(|entry| {
         fs::metadata(entry.unwrap().path())

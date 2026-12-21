@@ -200,7 +200,15 @@ fn track(entry: View<'_>) -> Result<(TrackUid, PhysicalEntry)> {
 /// These are input limits, not an RSS bound. Zero-byte integer flags (including
 /// `FlagForced` and `FlagCommentary`) are explicitly unsupported, not absent or false.
 pub fn read_observation(file: &File, source: &SourceIdentity) -> Result<TrackObservation> {
-    stable(file, source, Side::Source)?;
+    read_for_role(file, source, Side::Source)
+}
+
+pub(in crate::media) fn read_for_role(
+    file: &File,
+    source: &SourceIdentity,
+    side: Side,
+) -> Result<TrackObservation> {
+    stable(file, source, side)?;
     if !(1..=MAX_FILE).contains(&source.size) {
         return Err(NotProven::Limit);
     }
@@ -230,7 +238,7 @@ pub fn read_observation(file: &File, source: &SourceIdentity) -> Result<TrackObs
     if out.is_empty() {
         return Err(UnsupportedLayout);
     }
-    stable(file, source, Side::Source)?;
+    stable(file, source, side)?;
     Ok(TrackObservation {
         source: source.clone(),
         entries: out,

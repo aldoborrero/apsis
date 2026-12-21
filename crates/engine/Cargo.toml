@@ -9,6 +9,11 @@ description = "apsis transcode planner and ffmpeg command builder (port of pyflo
 [features]
 # Optional helper that shells out to ffprobe; the core is pure (parses JSON).
 probe-exec = []
+# Only the CLI's Linux synthetic test harness opts in; contains no editor.
+disposable-joint-lab = ["dep:nix"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.31.3", optional = true, features = ["fs"] }
 
 [dependencies]
 icu_normalizer = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
