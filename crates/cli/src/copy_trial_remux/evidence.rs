@@ -10,6 +10,9 @@ use serde::Deserialize;
 
 #[path = "audit.rs"]
 mod audit;
+#[path = "timing.rs"]
+mod timing;
+pub(super) use timing::explain;
 
 #[derive(Deserialize)]
 struct Packet {
@@ -19,16 +22,30 @@ struct Packet {
     duration: u64,
     size: String,
     data_hash: String,
+    #[serde(default)]
+    side_data_list: Vec<serde_json::Value>,
+}
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Row {
+    Packet(Packet),
+    Frame {
+        stream_index: u32,
+        pts: i64,
+        duration: u64,
+        nb_samples: Option<u32>,
+    },
 }
 #[derive(Deserialize)]
 struct Document {
-    packets: Vec<Packet>,
+    packets_and_frames: Vec<Row>,
 }
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Observation {
     clock: String,
     times: Vec<(i64, i64, u64)>,
     payloads: Vec<(u64, String)>,
+    frames: Vec<(i64, u64, Option<u32>)>,
 }
 pub(super) type Packets = BTreeMap<TrackUid, Observation>;
 
@@ -57,10 +74,11 @@ pub(super) async fn packets(f: &File, inv: &Inventory) -> Result<Packets, Error>
         "-print_format",
         "json",
         "-show_packets",
+        "-show_frames",
         "-show_data_hash",
         "sha256",
         "-show_entries",
-        "packet=stream_index,pts,dts,duration,size,data_hash",
+        "packet=stream_index,pts,dts,duration,size,data_hash:packet_side_data=side_data_type,skip_samples,discard_padding:frame=stream_index,pts,duration,nb_samples",
         "-i",
         "/proc/self/fd/0",
     ])
@@ -77,7 +95,7 @@ pub(super) async fn packets(f: &File, inv: &Inventory) -> Result<Packets, Error>
 }
 
 fn index_packets(inv: &Inventory, doc: Document) -> Result<Packets, Error> {
-    if doc.packets.is_empty() || doc.packets.len() > 128 {
+    if doc.packets_and_frames.is_empty() || doc.packets_and_frames.len() > 128 {
         return Err(Error::Input);
     }
     let mut indices = BTreeMap::new();
@@ -114,7 +132,26 @@ fn index_packets(inv: &Inventory, doc: Document) -> Result<Packets, Error> {
             return Err(Error::Input);
         }
     }
-    for p in doc.packets {
+    for item in doc.packets_and_frames {
+        let p = match item {
+            Row::Frame {
+                stream_index,
+                pts,
+                duration,
+                nb_samples,
+            } => {
+                result
+                    .get_mut(indices.get(&stream_index).ok_or(Error::Input)?)
+                    .ok_or(Error::Input)?
+                    .frames
+                    .push((pts, duration, nb_samples));
+                continue;
+            }
+            Row::Packet(p) => p,
+        };
+        if !p.side_data_list.is_empty() {
+            return Err(Error::MediaMetadata);
+        }
         let row = result
             .get_mut(indices.get(&p.stream_index).ok_or(Error::Input)?)
             .ok_or(Error::Input)?;
@@ -134,7 +171,10 @@ fn index_packets(inv: &Inventory, doc: Document) -> Result<Packets, Error> {
         row.times.push((p.pts, p.dts, p.duration));
         row.payloads.push((size, p.data_hash));
     }
-    if result.values().any(|r| r.times.is_empty()) {
+    if result
+        .values()
+        .any(|r| r.times.is_empty() || r.frames.is_empty())
+    {
         return Err(Error::Input);
     }
     Ok(result)
@@ -168,7 +208,7 @@ pub(super) fn verify_veto(
     variant: Variant,
 ) {
     let diff = preservation::compare(before, after);
-    audit::all(&diff);
+    audit::all(&before.inventory, &after.inventory, &diff, variant);
     assert_eq!(veto(&diff, a, b), NotProven::MetadataDifference);
     assert_eq!(
         veto(&diff, a, &Packets::new()),

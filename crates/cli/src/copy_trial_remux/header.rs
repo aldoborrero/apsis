@@ -1,8 +1,10 @@
-//! Laboratory only: exact `SegmentUID` and `DateUTC` of *this generated master*.
+//! Laboratory only: positioned header, timing and TrackEntry evidence for D2b.
 //! Use the pinned `MKVToolNix` parser to locate the leaves; never search for byte
 //! patterns, guess a time zone, or round the JSON timestamp. No general EBML
 //! decoder or command-line/date parser here.
 use super::*;
+#[path = "track_bytes.rs"]
+mod track_bytes;
 
 pub(super) const EPOCH: &str = "2001-01-01T00:00:00Z";
 const FF_EPOCH: &str = "2001-01-01T00:00:00.000000Z";
@@ -12,6 +14,8 @@ pub(super) struct FixtureHeader {
     // Date is a singleton: this trial can encode only EXACTLY the Matroska epoch.
     uid: u128,
     locations: Locations,
+    pub(super) ticks: u16,
+    entries: track_bytes::Entries,
 }
 
 fn canonical_uid(s: &str) -> Option<u128> {
@@ -81,6 +85,8 @@ fn declarations(inv: &Inventory) -> Result<u128, Error> {
 struct Locations {
     date: u64,
     uid: u64,
+    scale: u64,
+    duration: u64,
 }
 /// An exact, bounded dialect of mkvinfo 104's English positioned tree. Require
 /// one Segment and one Segment Info, only known direct children, and precisely
@@ -92,6 +98,8 @@ fn locate(text: &str) -> Option<Locations> {
     let mut seen = BTreeSet::new();
     let mut date = None;
     let mut uid = None;
+    let mut scale = None;
+    let mut duration = None;
     for line in text.lines() {
         if line.starts_with("+ ") {
             inside = false;
@@ -114,10 +122,9 @@ fn locate(text: &str) -> Option<Locations> {
             match field {
                 "Date" => date = Some(offset),
                 "Segment UID" => uid = Some(offset),
-                "Timestamp scale"
-                | "Multiplexing application"
-                | "Writing application"
-                | "Duration" => (),
+                "Timestamp scale" => scale = Some(offset),
+                "Duration" => duration = Some(offset),
+                "Multiplexing application" | "Writing application" => (),
                 _ => return None,
             }
         }
@@ -128,6 +135,8 @@ fn locate(text: &str) -> Option<Locations> {
     Some(Locations {
         date: date?,
         uid: uid?,
+        scale: scale?,
+        duration: duration?,
     })
 }
 
@@ -148,6 +157,45 @@ fn leaves(file: &File, loc: &Locations, uid: u128) -> Result<(), Error> {
         return Err(Error::Input);
     }
     Ok(())
+}
+
+// Positioned leaves, not a second EBML reader. Accept only the two exact
+// integral float values and the unit of the D2b fixture, not a tolerance.
+fn segment_ticks(f: &File, loc: &Locations, inv: &Inventory) -> Result<u16, Error> {
+    let mut scale = [0; 7];
+    let mut duration = [0; 3];
+    let mut payload = [0; 8];
+    f.read_exact_at(&mut scale, loc.scale)
+        .map_err(|_| Error::Input)?;
+    f.read_exact_at(&mut duration, loc.duration)
+        .map_err(|_| Error::Input)?;
+    let width = match duration {
+        [0x44, 0x89, 0x84] => 4,
+        [0x44, 0x89, 0x88] => 8,
+        _ => return Err(Error::Input),
+    };
+    f.read_exact_at(
+        &mut payload[..width],
+        loc.duration.checked_add(3).ok_or(Error::Input)?,
+    )
+    .map_err(|_| Error::Input)?;
+    let props = &inv.mkvmerge.0["container"]["properties"];
+    if scale != [0x2a, 0xd7, 0xb1, 0x83, 0x0f, 0x42, 0x40]
+        || props["timestamp_scale"].as_u64() != Some(1_000_000)
+    {
+        return Err(Error::Input);
+    }
+    [256u16, 300]
+        .into_iter()
+        .find(|&n| {
+            props["duration"].as_u64() == Some(u64::from(n) * 1_000_000)
+                && if width == 4 {
+                    payload[..4] == f32::from(n).to_be_bytes()
+                } else {
+                    payload == f64::from(n).to_be_bytes()
+                }
+        })
+        .ok_or(Error::Input)
 }
 
 impl FixtureHeader {
@@ -177,14 +225,32 @@ impl FixtureHeader {
         if bytes.len() > 128 << 10 {
             return Err(Error::ProbeLimit);
         }
-        let loc = locate(std::str::from_utf8(&bytes).map_err(|_| Error::MediaMetadata)?)
-            .ok_or(Error::MediaMetadata)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| Error::MediaMetadata)?;
+        let loc = locate(text).ok_or(Error::MediaMetadata)?;
+        let entries = track_bytes::observe(text, file, inv).ok_or(Error::MediaMetadata)?;
         leaves(file, &loc, uid)?;
+        let ticks = segment_ticks(file, &loc, inv)?;
+        let padding = text
+            .lines()
+            .filter(|l| l.to_ascii_lowercase().contains("discard padding:"))
+            .count();
+        let delay = text
+            .lines()
+            .filter(|l| l.to_ascii_lowercase().contains("codec delay:"))
+            .count();
+        println!(
+            "Positioned Segment Info: scale=1000000ns ticks={ticks}; mkvinfo reported DiscardPadding={padding} CodecDelay={delay} occurrences"
+        );
+        if padding != 0 || delay != 0 {
+            return Err(Error::Input);
+        }
         check()?;
         Ok(Self {
             source: inv.source.clone(),
             uid,
             locations: loc,
+            ticks,
+            entries,
         })
     }
 
@@ -255,6 +321,17 @@ impl FixtureHeader {
             declarations(&fresh).is_ok()
         );
         check()
+    }
+
+    pub(super) fn check_stream_copy(&self, output: &Self) {
+        assert!(track_bytes::check(&self.entries, &output.entries));
+        assert!(track_bytes::wrong_dimension_rejected(
+            &self.entries,
+            &output.entries
+        ));
+        println!(
+            "D2b TrackEntry payloads by UID: audio numbers 1↔3, video remains 2; DisplayWidth/Height each still 16 (1→4 octets). Remaining child bytes match, including CodecPrivate. A width/height value change is not a representation change."
+        );
     }
 
     pub(super) fn same_values(&self, other: &Self) -> bool {

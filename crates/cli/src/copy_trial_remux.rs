@@ -228,6 +228,23 @@ async fn trial(variant: Variant) {
     let header = match variant {
         Variant::Ordinary => None,
         Variant::KeepFixtureHeader => {
+            // M3 binds the physical source descriptors and TrackNumbers to
+            // the complete inventory by UID. Do not pass an anonymous output
+            // off as a source to that reader: its source-only gate is intact.
+            let physical =
+                apsis_engine::media::validation::physical::read_observation(&src.file, &inv.source)
+                    .unwrap();
+            let view =
+                apsis_engine::media::languages::projection::project(&physical, Some(inv)).unwrap();
+            assert_eq!(view.inventory_blockers.as_deref(), Some([].as_slice()));
+            assert_eq!(
+                view.by_uid[&EN].physical.fields.language_bcp47.as_deref(),
+                Some("en-GB")
+            );
+            assert_eq!(
+                view.by_uid[&ES].physical.fields.language_bcp47.as_deref(),
+                Some("es-MX")
+            );
             Some(ok(header::FixtureHeader::inspect(&src.file, inv).await))
         }
     };
@@ -269,6 +286,28 @@ async fn trial(variant: Variant) {
         ok(h.check_rejections(&src, inv).await);
         let output = ok(header::FixtureHeader::inspect(&ro, &after.inventory).await);
         assert!(h.same_values(&output));
+        h.check_stream_copy(&output);
+        // A metadata-only validator must still reject this UID permutation
+        // even if its caller asks for a real, well-formed title delta.
+        let title = [MetadataEdit {
+            uid: EN,
+            name: Some("fixture".into()),
+            language: None,
+            language_ietf: None,
+        }];
+        assert_eq!(
+            validate_copy(&before, &after, &title, Some((&src.file, &ro)), |_| Some(
+                title.to_vec()
+            )),
+            Err(NotProven::MetadataDifference)
+        );
+        evidence::explain(
+            &before,
+            &after,
+            &src_packets,
+            &dst_packets,
+            (h.ticks, output.ticks),
+        );
         assert!(matches!(output.options(&src), Err(Error::SourceChanged)));
         println!(
             "Both canonical SegmentUID and DateUTC leaves match byte-for-byte, including nanosecond precision; anonymous unpublished fixture only."
