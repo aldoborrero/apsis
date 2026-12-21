@@ -78,7 +78,7 @@ async fn retry_and_clean(fixture: Synthetic, original: &SourceIdentity, digest: 
 #[tokio::test]
 #[ignore = "synthetic CPU recovery; requires trusted tools and O_TMPFILE"]
 async fn recover_after_partial_write_enospc() {
-    let fixture = synthetic();
+    let fixture = synthetic().await;
     let src = ok(PinnedFixture::open(&fixture.0));
     let digest = hash(&src.file);
     let scratch = PrivateDir::new().unwrap();
@@ -102,7 +102,7 @@ async fn recover_after_partial_write_enospc() {
 #[tokio::test]
 #[ignore = "opt-in private child interruption; requires Linux procfs and coreutils tee"]
 async fn recover_after_killing_only_the_partial_writer() {
-    let fixture = synthetic();
+    let fixture = synthetic().await;
     let src = ok(PinnedFixture::open(&fixture.0));
     let digest = hash(&src.file);
     let request = audio_request(&ok(src.observe().await));
@@ -151,7 +151,7 @@ async fn recover_after_killing_only_the_partial_writer() {
 #[tokio::test]
 #[ignore = "opt-in concurrent CPU trials on one synthetic source"]
 async fn concurrent_trials_are_independent_and_reject_swapped_fds() {
-    let fixture = synthetic();
+    let fixture = synthetic().await;
     let src = ok(PinnedFixture::open(&fixture.0));
     let digest = hash(&src.file);
     let request = audio_request(&ok(src.observe().await));

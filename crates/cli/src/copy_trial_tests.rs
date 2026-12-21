@@ -9,6 +9,9 @@ use apsis_engine::media::{
 
 use super::*;
 
+#[path = "copy_trial_metadata_tests.rs"]
+mod configured;
+
 #[path = "copy_trial_recovery_tests.rs"]
 mod recovery;
 
@@ -25,24 +28,33 @@ fn ok<T>(r: Result<T, Error>) -> T {
     r.unwrap_or_else(|e| panic!("{}", e.public().1))
 }
 
-fn synthetic() -> Synthetic {
+enum FixtureShape {
+    Legacy,
+    Neutral,
+    NoCommentaryFlag,
+    Commentary,
+    IndexedClusters,
+}
+
+async fn synthetic() -> Synthetic {
+    fabricate(FixtureShape::Legacy).await
+}
+
+async fn fabricate(shape: FixtureShape) -> Synthetic {
     let fixture = Synthetic(PrivateDir::new().unwrap());
     let dir = fd_path(&fixture.0.dir);
     // Fixture fabrication only. The trial writer has no transcoder or muxer.
-    let checked = |tool: Tool, args: &[&str]| {
-        assert!(
-            TestCommand::new(ok(tool.path()))
-                .current_dir(&dir)
-                .args(args)
-                .env_clear()
-                .env("HOME", "/dev/null")
-                .env("LC_ALL", "C.UTF-8")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .status()
-                .unwrap()
-                .success()
-        );
+    let checked = async |tool: Tool, args: &[&str]| {
+        let mut cmd = Command::new(ok(Tool::Limit.path()));
+        cmd.args(["--core=0:0", "--fsize=16777216:16777216", "--"])
+            .arg(ok(tool.path()))
+            .current_dir(&dir)
+            .args(args)
+            .env_clear()
+            .env("HOME", "/dev/null")
+            .env("LC_ALL", "C.UTF-8")
+            .stdin(Stdio::null());
+        assert_eq!(ok(probe::capture(cmd, Some(0)).await).0.len(), 0);
     };
     checked(
         Tool::FixtureAudio,
@@ -60,36 +72,50 @@ fn synthetic() -> Synthetic {
             "1",
             "tone.flac",
         ],
-    );
-    fs::write(
-        dir.join("other.srt"),
-        b"1\n00:00:00,000 --> 00:00:00,080\nAPSIS_PACKET_CONTENT\n",
     )
-    .unwrap();
-    checked(
-        Tool::Muxer,
-        &[
-            "--quiet",
-            "-o",
-            "fixture.mkv",
-            "--language",
-            "0:es-MX",
-            "--commentary-flag",
-            "0:0",
-            "--hearing-impaired-flag",
-            "0:0",
-            "--visual-impaired-flag",
-            "0:0",
-            "--text-descriptions-flag",
-            "0:0",
-            "tone.flac",
+    .await;
+    let mut args = vec!["--quiet", "-o", "fixture.mkv"];
+    if !matches!(shape, FixtureShape::Legacy) {
+        args.extend([
+            "--disable-track-statistics-tags",
+            "--no-global-tags",
+            "--no-track-tags",
+        ]);
+    }
+    if matches!(shape, FixtureShape::IndexedClusters) {
+        args.push("--clusters-in-meta-seek");
+    }
+    args.extend([
+        "--language",
+        "0:es-MX",
+        "--hearing-impaired-flag",
+        "0:0",
+        "--visual-impaired-flag",
+        "0:0",
+        "--text-descriptions-flag",
+        "0:0",
+    ]);
+    match shape {
+        FixtureShape::NoCommentaryFlag => (),
+        FixtureShape::Commentary => args.extend(["--commentary-flag", "0:1"]),
+        _ => args.extend(["--commentary-flag", "0:0"]),
+    }
+    args.push("tone.flac");
+    if matches!(shape, FixtureShape::Legacy) {
+        fs::write(
+            dir.join("other.srt"),
+            b"1\n00:00:00,000 --> 00:00:00,080\nAPSIS_PACKET_CONTENT\n",
+        )
+        .unwrap();
+        args.extend([
             "--language",
             "0:en-GB",
             "--forced-display-flag",
             "0:1",
             "other.srt",
-        ],
-    );
+        ]);
+    }
+    checked(Tool::Muxer, &args).await;
     fixture
 }
 
@@ -106,7 +132,7 @@ fn hash(file: &File) -> Vec<u8> {
 #[tokio::test]
 #[ignore = "opt-in CPU trial; requires the pinned tools, Linux procfs and O_TMPFILE"]
 async fn edit_independent_synthetic_copy() {
-    let fixture = synthetic();
+    let fixture = synthetic().await;
     let src = ok(PinnedFixture::open(&fixture.0));
     let before = ok(src.observe().await);
     assert!(before.blockers.is_empty(), "{:?}", before.blockers);
@@ -142,13 +168,11 @@ async fn edit_independent_synthetic_copy() {
 }
 
 fn audio_request(before: &Inventory) -> MetadataEdit {
-    let uid = before
-        .tracks
-        .iter()
-        .find(|t| t.kind == TrackKind::Audio)
-        .unwrap()
-        .uid
-        .unwrap();
+    // All fixtures in this module fabricate exactly one audio track. Confirm its
+    // observed UID independently, not an ordinal or a UID selected by the plan.
+    let mut audio = before.tracks.iter().filter(|t| t.kind == TrackKind::Audio);
+    let uid = audio.next().unwrap().uid.unwrap();
+    assert!(audio.next().is_none());
     MetadataEdit {
         uid,
         name: Some("Español Latino (FLAC 1.0)".into()),
@@ -194,7 +218,7 @@ fn check_observations(before: &Inventory, after: &Inventory, request: &MetadataE
 #[tokio::test]
 #[ignore = "opt-in CPU integrated metadata trial; requires trusted tools and O_TMPFILE"]
 async fn validate_anonymous_synthetic_copy() {
-    let fixture = synthetic();
+    let fixture = synthetic().await;
     let src = ok(PinnedFixture::open(&fixture.0));
     let digest = hash(&src.file);
     let request = audio_request(&ok(src.observe().await));

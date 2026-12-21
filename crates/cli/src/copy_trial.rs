@@ -15,8 +15,9 @@ use apsis_engine::media::{
 };
 use tokio::process::Command;
 
-use super::{identity, inspect_pinned};
+use super::{build_inventory, identity, inspect_pinned, observe_pinned};
 use crate::{Error, probe};
+use apsis_engine::media::model::Capture;
 
 // Set by the trusted builder of the opt-in test binary. No runtime override,
 // PATH fallback, or caller-selected executable/arguments for the writer.
@@ -302,22 +303,32 @@ struct PendingTrial {
 }
 
 impl PendingTrial {
+    fn check_copy(&self) -> Result<(), Error> {
+        let m = self
+            .read_only
+            .metadata()
+            .map_err(|_| Error::SourceChanged)?;
+        (m.nlink() == 0 && m.is_file() && identity(&m) == self.copy_id)
+            .then_some(())
+            .ok_or(Error::SourceChanged)
+    }
+
     async fn observe_copy(&self) -> Result<Inventory, Error> {
-        inspect_pinned(&self.read_only, &self.copy_id, || {
-            let m = self
-                .read_only
-                .metadata()
-                .map_err(|_| Error::SourceChanged)?;
-            (m.nlink() == 0 && m.is_file() && identity(&m) == self.copy_id)
-                .then_some(())
-                .ok_or(Error::SourceChanged)
-        })
-        .await
+        inspect_pinned(&self.read_only, &self.copy_id, || self.check_copy()).await
     }
 
     /// Check only a particular instant and two pinned files. No output handle,
     /// installation capability, public operation or persistent success marker.
     async fn verify(&self, src: &PinnedFixture<'_>) -> Result<(), NotProven> {
+        self.verify_with(src, |_, _, _| Ok(())).await
+    }
+
+    // Additional policy gates consume exactly the copy capture used for validation.
+    async fn verify_with(
+        &self,
+        src: &PinnedFixture<'_>,
+        extra_gate: impl FnOnce(Capture<'_>, Capture<'_>, &Inventory) -> Result<(), Error>,
+    ) -> Result<(), NotProven> {
         src.check().map_err(|_| NotProven::SourceMismatch)?;
         if self.trial.source() != &src.source {
             return Err(NotProven::SourceMismatch);
@@ -334,9 +345,18 @@ impl PendingTrial {
             return Err(NotProven::Limit);
         }
         let after = preservation::manifest(
-            self.observe_copy()
-                .await
-                .map_err(|_| NotProven::InventoryBlocked)?,
+            observe_pinned(
+                &self.read_only,
+                id,
+                || self.check_copy(),
+                |mk, ff| {
+                    let inventory = build_inventory(mk, ff)?;
+                    extra_gate(mk, ff, &inventory)?;
+                    Ok(inventory)
+                },
+            )
+            .await
+            .map_err(|_| NotProven::InventoryBlocked)?,
         );
         let result = validate_copy(
             &self.before,
@@ -416,6 +436,15 @@ async fn edit_authorized(
         before: preservation::manifest(inventory),
     })))
 }
+
+#[path = "copy_trial_encoding.rs"]
+mod encoding;
+
+#[path = "copy_trial_metadata.rs"]
+mod metadata;
+
+#[path = "copy_trial_remux.rs"]
+mod remux;
 
 #[path = "copy_trial_tests.rs"]
 mod tests;
