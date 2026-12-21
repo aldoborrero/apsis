@@ -1,11 +1,13 @@
 //! Read-only projection of an identity-bound TrackEntry observation. No wire
 //! representation and no conversion to an inventory, recommendation or plan.
+mod agreement;
 use super::*;
 use crate::media::{
     inventory, iso,
     model::{Blocker, SourceIdentity},
     validation::physical::{PhysicalEntry, PhysicalTrack, TrackObservation},
 };
+pub use agreement::Corroboration;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LanguageElement {
@@ -70,6 +72,7 @@ pub struct ProjectedTrack<'a> {
     pub physical: &'a PhysicalEntry,
     pub effective: EffectiveTrack<'a>,
     pub evidence: SemanticEvidence,
+    pub corroboration: Corroboration,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -270,8 +273,17 @@ fn project_row<'a>(
     if hints.negates_original && flag_roles.contains(&Role::Original) {
         f.conflict("title_flag_disagreement");
     }
+    let mut corroboration = Corroboration::default();
     if let Some((t, s)) = probe {
-        compare_tools(t, s, p, &effective, &mut f);
+        corroboration = compare_tools(
+            t,
+            s,
+            p,
+            &effective,
+            language.as_deref(),
+            region.as_deref(),
+            &mut f,
+        );
         if f.reasons.contains("probe_language_disagreement")
             || f.reasons.contains("probe_tag_disagreement")
         {
@@ -282,6 +294,7 @@ fn project_row<'a>(
     ProjectedTrack {
         physical: entry,
         effective,
+        corroboration,
         evidence: SemanticEvidence {
             language,
             region,
@@ -351,8 +364,10 @@ fn compare_tools(
     paired: Option<&Stream>,
     p: &PhysicalTrack,
     e: &EffectiveTrack<'_>,
+    base: Option<&str>,
+    region: Option<&str>,
     f: &mut Findings,
-) {
+) -> Corroboration {
     if paired.is_none() {
         if t.mapping == Mapping::Conflict {
             f.conflict("mapping_conflict")
@@ -385,10 +400,8 @@ fn compare_tools(
     if !legacy_default(ff) {
         compare_language(selected, ff, f);
     }
-    for title in [text(prop("track_name"), f), probe_tag(tags, "title", f)]
-        .into_iter()
-        .flatten()
-    {
+    let names = [text(prop("track_name"), f), probe_tag(tags, "title", f)];
+    for title in names.into_iter().flatten() {
         match p.name.as_deref() {
             Some(s) if s != title => f.conflict("probe_name_disagreement"),
             None if !title.is_empty() => f.review("uncorroborated_probe_name"),
@@ -411,6 +424,13 @@ fn compare_tools(
         {
             f.conflict("flag_disagreement");
         }
+    }
+    let language_pair = base
+        .filter(|_| f.state() == EvidenceState::Consistent)
+        .and_then(|b| agreement::language_pair(p, e.language, b, region, [iso, ietf, ff]));
+    Corroboration {
+        name: p.name.is_some() && names.iter().all(|n| *n == p.name.as_deref()),
+        language_pair,
     }
 }
 

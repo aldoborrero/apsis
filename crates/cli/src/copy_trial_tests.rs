@@ -34,6 +34,12 @@ enum FixtureShape {
     NoCommentaryFlag,
     Commentary,
     IndexedClusters,
+    TechnicalName,
+    TechnicalNameUnknown,
+    RoleName,
+    FullName,
+    SameTarget,
+    LegacyLanguage,
 }
 
 async fn synthetic() -> Synthetic {
@@ -85,22 +91,46 @@ async fn fabricate(shape: FixtureShape) -> Synthetic {
     if matches!(shape, FixtureShape::IndexedClusters) {
         args.push("--clusters-in-meta-seek");
     }
-    args.extend([
-        "--language",
-        "0:es-MX",
+    if matches!(shape, FixtureShape::LegacyLanguage) {
+        args.extend(["--disable-language-ietf", "--language", "0:jpn"]);
+    } else {
+        args.extend(["--language", "0:es-MX"]);
+    }
+    let neutral = [
         "--hearing-impaired-flag",
         "0:0",
         "--visual-impaired-flag",
         "0:0",
         "--text-descriptions-flag",
         "0:0",
-    ]);
+    ];
+    args.extend(neutral);
     match shape {
-        FixtureShape::NoCommentaryFlag => (),
+        FixtureShape::TechnicalName
+        | FixtureShape::TechnicalNameUnknown
+        | FixtureShape::SameTarget => args.extend(["--track-name", "0:FLAC"]),
+        FixtureShape::RoleName => args.extend(["--track-name", "0:FLAC Commentary"]),
+        FixtureShape::FullName => args.extend(["--track-name", "0:Full"]),
+        _ => (),
+    }
+    match shape {
+        FixtureShape::NoCommentaryFlag | FixtureShape::TechnicalNameUnknown => (),
         FixtureShape::Commentary => args.extend(["--commentary-flag", "0:1"]),
         _ => args.extend(["--commentary-flag", "0:0"]),
     }
     args.push("tone.flac");
+    if matches!(shape, FixtureShape::SameTarget) {
+        args.extend(neutral);
+        args.extend([
+            "--language",
+            "0:es-MX",
+            "--track-name",
+            "0:1.0",
+            "--commentary-flag",
+            "0:0",
+            "tone.flac",
+        ]);
+    }
     if matches!(shape, FixtureShape::Legacy) {
         fs::write(
             dir.join("other.srt"),

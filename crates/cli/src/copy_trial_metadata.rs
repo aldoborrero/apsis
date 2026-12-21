@@ -2,6 +2,11 @@
 //! never authorize a new value, writer or destination. One synthetic movie,
 //! one independently confirmed audio title, no output handle or receipt.
 use apsis_engine::{
+    media::{
+        languages::projection::{Projection, project},
+        model::EvidenceState,
+        validation::physical::read_observation,
+    },
     plan::policy::{Operation, Status},
     policy::{CompiledPolicy, LibraryId},
 };
@@ -19,9 +24,61 @@ pub(super) enum Veto {
     Stale,
     Observation,
     Policy,
+    Fields,
+    Evidence,
     FixedTrial,
     CopyFailed,
     Unverified(NotProven),
+}
+
+/// Check only the evidence needed by the requested fields. This is a veto,
+/// not a second title classifier: technical incumbents, target generation and
+/// collision checks remain the compiled policy's responsibility. The fixed
+/// trial may still reject a fully corroborated request.
+fn field_requirements(view: &Projection<'_>, edit: &MetadataEdit) -> Result<(), Veto> {
+    if view.inventory_blockers.as_deref() != Some(&[])
+        || view
+            .by_uid
+            .values()
+            .any(|r| r.evidence.state != EvidenceState::Consistent)
+    {
+        return Err(Veto::Evidence);
+    }
+    let row = view.by_uid.get(&edit.uid).ok_or(Veto::Stale)?;
+    if edit.name.is_some() {
+        let f = &row.physical.fields;
+        // For an incumbent, check what the name actually says; replacing a
+        // technical spelling does not prove a role absent. For a blank name
+        // retain the fixed trial's narrower neutral-audio baseline even when
+        // a tool would publish a zero for an unspecified protective flag.
+        let incumbent = f.name.as_deref().is_some_and(|s| !s.is_empty());
+        let blank_unverified = !incumbent
+            && [
+                f.hearing_impaired,
+                f.visual_impaired,
+                f.text_descriptions,
+                f.commentary,
+            ]
+            .into_iter()
+            .any(|v| v != Some(false));
+        if row.physical.track_type != 2
+            || blank_unverified
+            || f.original.is_some()
+            || !row.evidence.title_roles.is_empty()
+            || !row.evidence.flag_roles.is_empty()
+            || (f.name.is_some() && !row.corroboration.name)
+        {
+            return Err(Veto::Evidence);
+        }
+    }
+    match (edit.language.as_deref(), edit.language_ietf.as_deref()) {
+        (None, None) if edit.name.is_some() => Ok(()),
+        (Some(iso), Some(tag)) => match &row.corroboration.language_pair {
+            Some((known_iso, known_tag)) if iso == *known_iso && tag == known_tag => Ok(()),
+            _ => Err(Veto::Evidence),
+        },
+        _ => Err(Veto::Fields),
+    }
 }
 
 struct Intersection<'a> {
@@ -90,15 +147,19 @@ impl Intersection<'_> {
             || src.check(),
             |mk, ff| {
                 let inv = build_inventory(mk, ff)?;
-                let agrees = self.corroborate(mk, ff, &inv, Operation::MetadataOnly);
+                let obs = read_observation(&src.file, &inv.source).map_err(|_| Error::Input)?;
+                let view = project(&obs, Some(&inv)).map_err(|_| Error::Input)?;
+                let agrees = field_requirements(&view, self.confirmed.edit).and_then(|()| {
+                    self.corroborate(mk, ff, &inv, Operation::MetadataOnly)
+                        .then_some(())
+                        .ok_or(Veto::Policy)
+                });
                 Ok((inv, agrees))
             },
         )
         .await
         .map_err(|_| Veto::Observation)?;
-        if !agrees {
-            return Err(Veto::Policy);
-        }
+        agrees?;
         let trial = authorize_observation(
             src,
             &inv,

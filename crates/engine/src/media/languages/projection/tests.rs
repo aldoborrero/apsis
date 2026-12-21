@@ -271,6 +271,87 @@ fn language_precedence_and_unsupported_preferred_never_fall_back() {
 }
 
 #[test]
+fn corroboration_requires_positive_bound_name_and_supported_lossless_pair() {
+    let key = uid(u64::MAX);
+    for (legacy, bcp, ff, pair) in [
+        (
+            Some("fre"),
+            Some("fr-ca"),
+            Some("fra"),
+            Some(("fre", "fr-CA")),
+        ),
+        (Some("ger"), None, Some("de"), Some(("ger", "de"))),
+        (None, Some("fr-CA"), Some("fre"), Some(("fre", "fr-CA"))),
+        (None, None, Some("eng"), None),
+        (Some("fre-ca"), Some("fr"), Some("fre"), None),
+        (Some("chi"), Some("zh-Hant-TW"), Some("chi"), None),
+        (Some("fre"), Some("fr"), Some("fr-CA"), None),
+        (Some("eng"), Some("fr-CA"), Some("fre"), None),
+        (Some("fre"), Some("fr-CA"), None, None),
+    ] {
+        let obs = observation(PhysicalTrack {
+            name: Some("FLAC".into()),
+            language: legacy.map(str::to_owned),
+            language_bcp47: bcp.map(str::to_owned),
+            ..Default::default()
+        });
+        let mut inv = inventory(&obs);
+        let props = inv.tracks[0].mkvmerge.0["properties"]
+            .as_object_mut()
+            .unwrap();
+        props.remove("language");
+        for (k, v) in [
+            ("language", legacy),
+            ("language_ietf", bcp),
+            ("track_name", Some("FLAC")),
+        ] {
+            if let Some(v) = v {
+                props.insert(k.into(), json!(v));
+            }
+        }
+        let tags = inv.streams[0].ffprobe.0["tags"].as_object_mut().unwrap();
+        tags.remove("language");
+        if let Some(v) = ff {
+            tags.insert("language".into(), json!(v));
+        }
+        tags.insert("title".into(), json!("FLAC"));
+        let view = project(&obs, Some(&inv)).unwrap();
+        let c = &view.by_uid[&key].corroboration;
+        assert!(c.name);
+        assert_eq!(
+            c.language_pair.as_ref().map(|(i, b)| (*i, b.as_str())),
+            pair,
+            "{legacy:?}/{bcp:?}/{ff:?}"
+        );
+        assert_eq!(
+            project(&obs, None).unwrap().by_uid[&key].corroboration,
+            Corroboration::default()
+        );
+        inv.streams[0].ffprobe.0["tags"]
+            .as_object_mut()
+            .unwrap()
+            .remove("title");
+        assert!(
+            !project(&obs, Some(&inv)).unwrap().by_uid[&key]
+                .corroboration
+                .name
+        );
+        if bcp.is_some() {
+            inv.tracks[0].mkvmerge.0["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("language_ietf");
+            assert!(
+                project(&obs, Some(&inv)).unwrap().by_uid[&key]
+                    .corroboration
+                    .language_pair
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[test]
 fn role_bits_are_independent_and_captioning_is_not_hearing_impairment() {
     for (fields, role) in [
         (

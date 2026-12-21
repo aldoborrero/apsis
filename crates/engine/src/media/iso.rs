@@ -55,12 +55,13 @@ fn language_codes() -> &'static BTreeMap<&'static str, (&'static str, Option<&'s
 }
 
 #[cfg(unix)]
+pub(super) fn bibliographic_code(code: &str) -> Option<&'static str> {
+    language_codes().get(code.to_ascii_lowercase().as_str())?.1
+}
+
+#[cfg(unix)]
 pub(super) fn bibliographic(code: &str) -> bool {
-    code.len() == 3
-        && language_codes()
-            .get(code.to_ascii_lowercase().as_str())
-            .and_then(|(_, b)| *b)
-            .is_some_and(|b| b.eq_ignore_ascii_case(code))
+    code.len() == 3 && bibliographic_code(code).is_some_and(|b| b.eq_ignore_ascii_case(code))
 }
 
 pub(crate) fn canonical_base(code: &str) -> Option<&'static str> {

@@ -81,10 +81,10 @@ async fn reject_divergent_combined_reviewed_and_absent_intents() {
         language_ietf: Some("en-GB".into()),
         ..edit.clone()
     };
-    for denied in [&combined, &moved] {
+    for (denied, reason) in [(&combined, Veto::Policy), (&moved, Veto::Evidence)] {
         assert_eq!(
             exercise(&src, &p, confirmed(&src, &p, denied)).await,
-            Err(Veto::Policy)
+            Err(reason)
         );
         assert!(
             authorize_observation(
@@ -176,8 +176,150 @@ async fn reject_stale_revision_source_and_wrong_uid() {
     };
     assert_eq!(
         exercise(&src, &p, confirmed(&src, &p, &wrong)).await,
-        Err(Veto::Policy)
+        Err(Veto::Stale)
     );
+    ok(src.check());
+    assert_eq!(hash(&src.file), digest);
+}
+
+#[tokio::test]
+#[ignore = "field-specific evidence cannot grant new writer permissions"]
+async fn nonempty_titles_and_missing_language_partner() {
+    let p = compile_policy(CONFIG.as_bytes()).unwrap();
+    for (shape, veto) in [
+        (FixtureShape::TechnicalName, Veto::FixedTrial),
+        (FixtureShape::TechnicalNameUnknown, Veto::Policy),
+        (FixtureShape::RoleName, Veto::Evidence),
+    ] {
+        let fixture = fabricate(shape).await;
+        let src = ok(PinnedFixture::open(&fixture.0));
+        let digest = hash(&src.file);
+        let edit = audio_request(&ok(src.observe().await));
+        if veto == Veto::FixedTrial {
+            assert_eq!(
+                assessment(&src, &p).await,
+                (Status::Assessed, Some(Operation::MetadataOnly))
+            );
+        } else if veto == Veto::Policy {
+            assert_eq!(assessment(&src, &p).await.0, Status::Review);
+        }
+        assert_eq!(
+            exercise(&src, &p, confirmed(&src, &p, &edit)).await,
+            Err(veto)
+        );
+        ok(src.check());
+        assert_eq!(hash(&src.file), digest);
+    }
+    let fixture = fabricate(FixtureShape::LegacyLanguage).await;
+    let src = ok(PinnedFixture::open(&fixture.0));
+    let digest = hash(&src.file);
+    let inv = ok(src.observe().await);
+    assert!(
+        inv.tracks[0].mkvmerge.0["properties"]
+            .get("language_ietf")
+            .is_none()
+    );
+    let mut edit = audio_request(&inv);
+    edit.name = None;
+    for tag in [None, Some("ja")] {
+        edit.language_ietf = tag.map(str::to_owned);
+        assert_eq!(
+            exercise(&src, &p, confirmed(&src, &p, &edit)).await,
+            Err(Veto::Fields)
+        );
+    }
+    edit.language = Some("jpn".into());
+    for (tag, result) in [
+        (None, Veto::Fields),
+        (Some("ja-JP"), Veto::Evidence),
+        (Some("ja"), Veto::Policy),
+    ] {
+        edit.language_ietf = tag.map(str::to_owned);
+        assert_eq!(
+            exercise(&src, &p, confirmed(&src, &p, &edit)).await,
+            Err(result)
+        );
+    }
+    ok(src.check());
+    assert_eq!(hash(&src.file), digest);
+}
+
+#[tokio::test]
+#[ignore = "an uncontradicted role hint cannot be erased by combining fields"]
+async fn full_hint_distinguishes_language_from_name_requirements() {
+    let fixture = fabricate(FixtureShape::FullName).await;
+    let src = ok(PinnedFixture::open(&fixture.0));
+    let digest = hash(&src.file);
+    let p = compile_policy(CONFIG.as_bytes()).unwrap();
+    let name = audio_request(&ok(src.observe().await));
+    let pair = MetadataEdit {
+        uid: name.uid,
+        name: None,
+        language: Some("spa".into()),
+        language_ietf: Some("es-MX".into()),
+    };
+    let combined = MetadataEdit {
+        name: name.name.clone(),
+        ..pair.clone()
+    };
+    for (edit, why) in [
+        (&name, Veto::Evidence),
+        (&pair, Veto::Policy),
+        (&combined, Veto::Evidence),
+    ] {
+        assert_eq!(
+            exercise(&src, &p, confirmed(&src, &p, edit)).await,
+            Err(why)
+        );
+    }
+    ok(src.check());
+    assert_eq!(hash(&src.file), digest);
+}
+
+#[tokio::test]
+#[ignore = "the compiled policy owns cross-UID collision decisions"]
+async fn two_corroborated_tracks_cannot_claim_one_title() {
+    let fixture = fabricate(FixtureShape::SameTarget).await;
+    let src = ok(PinnedFixture::open(&fixture.0));
+    let digest = hash(&src.file);
+    let p = compile_policy(CONFIG.as_bytes()).unwrap();
+    let id = LibraryId::try_from("movies".to_owned()).unwrap();
+    let uids = ok(observe_pinned(
+        &src.file,
+        &src.source,
+        || src.check(),
+        |mk, ff| {
+            let inv = build_inventory(mk, ff)?;
+            let plan = p.plan_captures(&id, mk, ff).unwrap();
+            assert_eq!(plan.report().status, Status::Review);
+            assert!(
+                plan.report()
+                    .reviews
+                    .iter()
+                    .any(|r| r.reason == "name_collision")
+            );
+            Ok(inv
+                .tracks
+                .iter()
+                .map(|t| t.uid.unwrap())
+                .collect::<Vec<_>>())
+        },
+    )
+    .await);
+    assert_eq!(uids.len(), 2);
+    assert_ne!(uids[0], uids[1]);
+    for uid in uids {
+        let edit = MetadataEdit {
+            uid,
+            name: Some("Español Latino (FLAC 1.0)".into()),
+            language: None,
+            language_ietf: None,
+        };
+        assert_eq!(
+            exercise(&src, &p, confirmed(&src, &p, &edit)).await,
+            Err(Veto::Policy)
+        );
+    }
     ok(src.check());
     assert_eq!(hash(&src.file), digest);
 }
@@ -234,7 +376,7 @@ async fn absent_is_not_observed_false_and_commentary_is_protected() {
         assert_eq!(assessment(&src, &p).await.0, Status::Review);
         assert_eq!(
             exercise(&src, &p, confirmed(&src, &p, &edit)).await,
-            Err(Veto::Policy)
+            Err(Veto::Evidence)
         );
         assert!(
             authorize_observation(
