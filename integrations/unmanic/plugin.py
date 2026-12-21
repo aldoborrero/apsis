@@ -21,6 +21,8 @@ Configuration (environment variables):
   PYFLOWS_FFPROBE         ffprobe binary (default: jellyfin-ffmpeg).
 """
 
+import hashlib
+import json
 import logging
 import os
 import shlex
@@ -43,7 +45,7 @@ if os.path.isdir(_SITE) and _SITE not in sys.path:
 from unmanic.libs.unplugins.settings import PluginSettings  # noqa: E402
 
 from _engine.command import build_encode_command  # noqa: E402
-from _engine.config import load_config  # noqa: E402
+from _engine.config import library_for_path, load_config  # noqa: E402
 from _engine.plan import container_suffix, plan_file  # noqa: E402
 from _engine.probe import probe_file  # noqa: E402
 
@@ -103,26 +105,75 @@ def _cfg():
 def _profile_for_path(cfg, path):
     """Pick the pyflows profile for a file by the configured library it lives
     under (longest matching ``library.path`` wins)."""
-    p = path or ""
-    best = None
-    for lib in cfg.libraries:
-        base = lib.path.rstrip("/")
-        if p == base or p.startswith(base + "/"):
-            if best is None or len(base) > len(best.path.rstrip("/")):
-                best = lib
+    best = library_for_path(cfg, path)
     if best is None:
         return None, None
     return cfg.profiles.get(best.profile), best.profile
 
 
+def _preview(cfg, profile, name, original, source, stage):
+    """Consume every dry-run call, including unsupported and failed probes."""
+    # Shadow runs exclusively in the external sweep. Both hooks remain legacy.
+    if profile.normalization.mode != "dry_run":
+        return False
+    from _engine.inventory import OutOfScope, inventory_file
+    from _engine.normalization import plan_normalization
+
+    digest = hashlib.sha256(
+        json.dumps(cfg.model_dump(mode="json"), sort_keys=True).encode()
+    ).hexdigest()
+    try:
+        if not original.lower().endswith(".mkv") or (
+            source and not source.lower().endswith(".mkv")
+        ):
+            raise OutOfScope("not_mkv")
+        if not source or not os.path.isfile(source):
+            raise FileNotFoundError(source)
+        inventory = inventory_file(source, FFPROBE)
+        report = plan_normalization(inventory, profile)
+        if profile.normalization.ugiat:
+            # Enrich only the finished report. No inference, writers or replanning.
+            try:
+                from _engine.ugiat_report import evidence_report
+
+                report["ugiat"] = evidence_report(
+                    source, inventory, report, profile.normalization.ugiat
+                )
+            except Exception:
+                report["ugiat"] = {"status": "abstain", "reason": "unavailable"}
+    except OutOfScope as exc:
+        report = {"classification": "out_of_scope", "reason": str(exc)}
+    except Exception as exc:
+        report = {
+            "classification": "blocked",
+            "blockers": [type(exc).__name__],
+            "detail": str(exc),
+        }
+    report.update(
+        stage=stage,
+        path=original,
+        profile=name,
+        config_digest=digest,
+        policy=profile.normalization.model_dump(exclude={"ugiat"}),
+        video=profile.video.model_dump(),
+    )
+    logger.info(
+        "MKV preview: %s", json.dumps(report, sort_keys=True, ensure_ascii=False)
+    )
+    return True
+
+
 def on_library_management_file_test(data):
     abspath = data.get("path")
     if not _is_video(abspath):
+        logger.debug("out_of_scope: excluded extension %r", abspath)
         return data
     try:
         cfg = _cfg()
         profile, name = _profile_for_path(cfg, abspath)
         if profile is None:
+            return data
+        if _preview(cfg, profile, name, abspath, abspath, "scan"):
             return data
         plan = plan_file(abspath, profile, ffprobe_path=FFPROBE)
         if not plan.should_skip:
@@ -192,11 +243,21 @@ def on_worker_process(data):
     file_out = data.get("file_out")
     original = data.get("original_file_path") or file_in
     if not _is_video(original):
+        logger.debug("out_of_scope: excluded extension %r", original)
         return data
     try:
         cfg = _cfg()
         profile, name = _profile_for_path(cfg, original)
         if profile is None:
+            return data
+
+        if _preview(cfg, profile, name, original, file_in, "worker"):
+            return data
+        # An inconsistent host request must not run a legacy profile against
+        # an input inside another library's read-only preview scope.
+        source_profile, _ = _profile_for_path(cfg, file_in)
+        if source_profile and source_profile.normalization.mode == "dry_run":
+            logger.warning("Blocked conflicting worker profiles for %r", original)
             return data
 
         # Sonarr/Radarr can replace a queued file (upgrade, .mp4 → .mkv import)

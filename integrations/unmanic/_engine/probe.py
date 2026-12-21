@@ -37,7 +37,11 @@ class ProbeResult:
 
 def parse_probe_output(raw_json: str) -> ProbeResult:
     """Parse ffprobe JSON output into a ProbeResult."""
-    data = json.loads(raw_json)
+    return parse_probe_data(json.loads(raw_json))
+
+
+def parse_probe_data(data: dict) -> ProbeResult:
+    """Share the legacy stream projection with the shadow inventory."""
     result = ProbeResult()
 
     for stream in data.get("streams", []):

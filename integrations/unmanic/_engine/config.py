@@ -92,11 +92,52 @@ class OutputConfig(BaseModel):
     replace_original: bool = True
 
 
+class UgiatEvidenceConfig(BaseModel, extra="forbid", strict=True):
+    cache_dir: str
+    key_file: str
+    window_seconds: int = Field(default=180, ge=1, le=600)
+
+    @field_validator("cache_dir", "key_file")
+    @classmethod
+    def _absolute(cls, value: str) -> str:
+        path = Path(value)
+        if path.anchor != "/" or ".." in path.parts or path == Path("/"):
+            raise ValueError("use an absolute local path without parent traversal")
+        return value
+
+
+class NormalizationConfig(BaseModel, extra="forbid", strict=True):
+    # Quote "off" in YAML: PyYAML otherwise parses it as a boolean.
+    mode: Literal["off", "dry_run", "shadow"]
+    content_class: Literal["movie", "tv", "anime", "by_subdir"] | None = None
+    policy_version: Literal["v1"] | None = None
+    ugiat: UgiatEvidenceConfig | None = None
+
+    @model_validator(mode="after")
+    def _require_policy(self) -> "NormalizationConfig":
+        if self.ugiat and self.mode == "off":
+            raise ValueError("Ugiat evidence requires dry_run or shadow")
+        if self.content_class == "by_subdir" and self.mode != "shadow":
+            raise ValueError("by_subdir requires shadow")
+        if self.mode != "off" and not (self.content_class and self.policy_version):
+            raise ValueError(f"{self.mode} requires content_class and policy_version")
+        return self
+
+
 class ProfileConfig(BaseModel):
+    normalization: NormalizationConfig = Field(
+        default_factory=lambda: NormalizationConfig(mode="off")
+    )
     video: VideoConfig
     audio: AudioConfig
     subtitles: SubtitleConfig
     output: OutputConfig
+
+    @model_validator(mode="after")
+    def _check_container(self) -> "ProfileConfig":
+        if self.normalization.mode != "off" and self.output.container.lower() != "mkv":
+            raise ValueError("normalization only supports MKV output")
+        return self
 
 
 class LibraryConfig(BaseModel):
@@ -137,6 +178,25 @@ class PyflowsConfig(BaseModel):
                     f"{list(self.profiles.keys())}"
                 )
         return self
+
+
+def library_for_path(cfg: PyflowsConfig, path: str) -> LibraryConfig | None:
+    """Longest directory-boundary match; preserve legacy path semantics."""
+
+    def match(normalize):
+        p = normalize(path) if path else ""
+        best, length = None, -1
+        for lib in cfg.libraries:
+            base = normalize(lib.path).rstrip("/")
+            if len(base) > length and (p == base or p.startswith(base + "/")):
+                best, length = lib, len(base)
+        return best
+
+    best = match(lambda value: value)
+    normalized = match(os.path.normpath)
+    if normalized and cfg.profiles[normalized.profile].normalization.mode == "dry_run":
+        return normalized
+    return best
 
 
 def load_config(path: Path) -> PyflowsConfig:

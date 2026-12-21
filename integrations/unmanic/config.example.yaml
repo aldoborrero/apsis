@@ -5,8 +5,8 @@
 # `path`s MUST match what Unmanic sees on disk (e.g. how the media is mounted in
 # the Unmanic container/LXC), which may differ from the pyflows daemon's mounts.
 #
-# `general.temp_dir`/`db_path` are required by the pyflows schema but unused by
-# the plugin (Unmanic owns the cache + queue) — any valid paths satisfy it.
+# `general.temp_dir`/`db_path` are optional and unused (Unmanic owns cache + queue).
+# The plugin selects binaries via PYFLOWS_FFMPEG / PYFLOWS_FFPROBE, not YAML.
 general:
   temp_dir: /tmp/pyflows-unmanic
   db_path: /tmp/pyflows-unmanic.db
@@ -28,8 +28,33 @@ libraries:
     path: /media/documentaries
     profile: documentary
 
+# SHADOW companion: merge the following fields into EXISTING profiles; these
+# lines are not complete profiles. Do not duplicate the profiles key. Keep
+# existing libraries, paths and legacy video/audio/subtitle/output settings.
+# No automatic scans. Only shadow_scan.py reads the optional evidence here.
+# profiles:
+#   movie:
+#     normalization: {mode: shadow, content_class: movie, policy_version: v1}
+#   tv:
+#     normalization: {mode: shadow, content_class: tv, policy_version: v1}
+#   anime:
+#     normalization: {mode: shadow, content_class: anime, policy_version: v1}
+#   kids:
+#     normalization: {mode: shadow, content_class: by_subdir, policy_version: v1}
+#   documentary:
+#     normalization: {mode: shadow, content_class: by_subdir, policy_version: v1}
+# by_subdir handles only movies/ and shows/ immediately under the library root.
+# To enable signed evidence, add the ugiat mapping shown below to each desired
+# shadow block. Do not switch to dry_run unless legacy work should stop.
+#
+# DRY RUN, optional in this checkout only. Uncomment ONE normalization line to suspend
+# this plugin's legacy work for that profile, including non-MKV and queued jobs.
+# Requires mkvmerge on PATH and ffprobe. Restart scanner and workers; verify
+# 'MKV preview:' in INFO logs. Remove the line or use normalization: {mode: "off"}
+# to resume legacy filtering. No apply mode. See README before enabling.
 profiles:
   tv:
+    # normalization: {mode: dry_run, content_class: tv, policy_version: v1}
     video:
       codec: hevc
       bit_depth: 10
@@ -51,6 +76,7 @@ profiles:
     output: {container: mkv, replace_original: true}
 
   anime:
+    # normalization: {mode: dry_run, content_class: anime, policy_version: v1}
     video:
       codec: hevc
       bit_depth: 10
@@ -72,6 +98,17 @@ profiles:
     output: {container: mkv, replace_original: true}
 
   movie:
+    # normalization: {mode: dry_run, content_class: movie, policy_version: v1}
+    # Optional authenticated evidence (README): use this block INSTEAD of the
+    # inline normalization above. Do not copy model weights or key bytes here.
+#     normalization:
+#       mode: dry_run
+#       content_class: movie
+#       policy_version: v1
+#       ugiat:
+#         cache_dir: /private/ugiat-cache
+#         key_file: /private/keys/ugiat
+#         window_seconds: 180
     video:
       codec: hevc
       bit_depth: 10
