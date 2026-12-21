@@ -152,14 +152,14 @@ fn split(
 fn index(v: Option<&Value>) -> Option<u32> {
     v?.as_u64()?.try_into().ok()
 }
-fn uid(v: Option<&Value>) -> Option<TrackUid> {
+pub(super) fn uid(v: Option<&Value>) -> Option<TrackUid> {
     let v = v?;
     if v.is_string() {
         return TrackUid::deserialize(v).ok();
     }
     NonZeroU64::new(v.as_u64()?).map(TrackUid)
 }
-fn kind(v: Option<&Value>, mkv: bool) -> TrackKind {
+pub(super) fn kind(v: Option<&Value>, mkv: bool) -> TrackKind {
     match v.and_then(Value::as_str) {
         Some("video") => TrackKind::Video,
         Some("audio") => TrackKind::Audio,
@@ -257,7 +257,7 @@ const FLAGS: &[(&str, &str)] = &[
     ("flag_commentary", "comment"),
     ("flag_original", "original"),
 ];
-fn disposition(v: &Value) -> Option<bool> {
+pub(super) fn disposition(v: &Value) -> Option<bool> {
     match v.as_u64()? {
         0 => Some(false),
         1 => Some(true),

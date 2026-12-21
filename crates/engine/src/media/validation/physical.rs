@@ -108,11 +108,27 @@ fn tracks_element<'a>(segment: View<'a>) -> Result<Elem<'a>> {
     Ok(tracks)
 }
 
-fn track(entry: View<'_>) -> Result<(TrackUid, u64, PhysicalTrack)> {
+/// Exact Matroska addressing, independent of probe IDs and stream order.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PhysicalEntry {
+    pub number: u64,
+    pub track_type: u64,
+    pub fields: PhysicalTrack,
+}
+
+/// The identity and complete UID set travel together from the bracketed FD read.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TrackObservation {
+    pub(crate) source: SourceIdentity,
+    pub(crate) entries: BTreeMap<TrackUid, PhysicalEntry>,
+}
+
+fn track(entry: View<'_>) -> Result<(TrackUid, PhysicalEntry)> {
     let fields = elements_with_limit(entry, MAX_CHILDREN)?;
     let uid = entry_uid(&fields)?;
     let number = uint(one(&fields, TRACK_NUMBER)?.data)?;
-    if number == 0 {
+    let track_type = uint(one(&fields, 0x83)?.data)?;
+    if number == 0 || track_type == 0 {
         return Err(UnsupportedLayout);
     }
     let mut out = PhysicalTrack::default();
@@ -123,7 +139,7 @@ fn track(entry: View<'_>) -> Result<(TrackUid, u64, PhysicalTrack)> {
             VOID | 0x41e4 | 0x003b_4040 | 0x0026_b240 | 0x6fab | 0x6624 => continue,
             id if !seen.insert(id) => return Err(UnsupportedLayout),
             CRC if e.pos == 0 && e.data.len() == 4 => (),
-            UID | TRACK_NUMBER => (),
+            UID | TRACK_NUMBER | 0x83 => (),
             0xb9 => out.enabled = flag(e.data)?,
             0x88 => out.default = flag(e.data)?,
             0x55aa => out.forced = flag(e.data)?,
@@ -137,13 +153,20 @@ fn track(entry: View<'_>) -> Result<(TrackUid, u64, PhysicalTrack)> {
             IETF => out.language_bcp47 = Some(text(e.data, true)?),
             NAME => out.name = Some(text(e.data, false)?),
             // Known opaque TrackEntry singleton children (Matroska schema).
-            0x83 | 0x6de7 | 0x6df8 | 0x0023_e383 | 0x0023_4e7a | 0x0023_314f | 0x537f | 0x55ee
-            | 0x86 | 0x63a2 | 0x0025_8688 | 0x7446 | 0x003a_9697 | 0xaa | 0x56aa | 0x56bb
-            | 0xe0 | 0xe1 | 0xe2 | 0xc0 | 0xc1 | 0xc6 | 0xc7 | 0xc4 | 0x6d80 => (),
+            0x6de7 | 0x6df8 | 0x0023_e383 | 0x0023_4e7a | 0x0023_314f | 0x537f | 0x55ee | 0x86
+            | 0x63a2 | 0x0025_8688 | 0x7446 | 0x003a_9697 | 0xaa | 0x56aa | 0x56bb | 0xe0
+            | 0xe1 | 0xe2 | 0xc0 | 0xc1 | 0xc6 | 0xc7 | 0xc4 | 0x6d80 => (),
             _ => return Err(UnsupportedLayout),
         }
     }
-    Ok((uid, number, out))
+    Ok((
+        uid,
+        PhysicalEntry {
+            number,
+            track_type,
+            fields: out,
+        },
+    ))
 }
 
 /// Observe every TrackEntry by its exact unsigned UID, or return no observations.
@@ -151,10 +174,7 @@ fn track(entry: View<'_>) -> Result<(TrackUid, u64, PhysicalTrack)> {
 /// opened. Positional reads do not disturb its cursor. Stat checks bracket the
 /// observation; they are not a content fingerprint or proof of media integrity.
 /// Only the finite single-document profile described by this module is supported.
-pub fn read_tracks(
-    file: &File,
-    source: &SourceIdentity,
-) -> Result<BTreeMap<TrackUid, PhysicalTrack>> {
+pub fn read_observation(file: &File, source: &SourceIdentity) -> Result<TrackObservation> {
     stable(file, source, Side::Source)?;
     if !(1..=MAX_FILE).contains(&source.size) {
         return Err(NotProven::Limit);
@@ -175,8 +195,8 @@ pub fn read_tracks(
         if out.len() == MAX_TRACKS {
             return Err(NotProven::Limit);
         }
-        let (uid, number, values) = track(e.data)?;
-        if !numbers.insert(number) || out.insert(uid, values).is_some() {
+        let (uid, entry) = track(e.data)?;
+        if !numbers.insert(entry.number) || out.insert(uid, entry).is_some() {
             return Err(UnsupportedLayout);
         }
     }
@@ -184,5 +204,20 @@ pub fn read_tracks(
         return Err(UnsupportedLayout);
     }
     stable(file, source, Side::Source)?;
-    Ok(out)
+    Ok(TrackObservation {
+        source: source.clone(),
+        entries: out,
+    })
+}
+
+/// Physical fields alone; use `read_observation` to retain the binding identity.
+pub fn read_tracks(
+    file: &File,
+    source: &SourceIdentity,
+) -> Result<BTreeMap<TrackUid, PhysicalTrack>> {
+    Ok(read_observation(file, source)?
+        .entries
+        .into_iter()
+        .map(|(uid, e)| (uid, e.fields))
+        .collect())
 }

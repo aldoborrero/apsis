@@ -28,6 +28,7 @@ fn entry(uid: u64, number: u16, extra: &[u8]) -> Vec<u8> {
         &[
             elem(UID, &uid.to_be_bytes()),
             elem(TRACK_NUMBER, &number.to_be_bytes()),
+            elem(0x83, &[17]),
             extra.to_vec(),
         ]
         .concat(),
@@ -109,7 +110,7 @@ fn ambiguous_fields_identities_or_invalid_values_give_no_rows() {
     invalid(entry(2, 0, &[]));
     for id in FLAGS
         .into_iter()
-        .chain([UID, TRACK_NUMBER, ISO, IETF, NAME])
+        .chain([UID, TRACK_NUMBER, 0x83, ISO, IETF, NAME])
     {
         invalid(entry(2, 2, &elem(id, &[1]).repeat(2)));
     }
@@ -126,6 +127,13 @@ fn ambiguous_fields_identities_or_invalid_values_give_no_rows() {
         vec![0xb9, 0xff],
     ] {
         invalid(entry(2, 2, &child));
+    }
+    for value in [None, Some(vec![]), Some(vec![0]), Some(vec![0; 9])] {
+        let mut fields = [elem(UID, &[2]), elem(TRACK_NUMBER, &[2])].concat();
+        if let Some(v) = value {
+            fields.extend(elem(0x83, &v));
+        }
+        invalid(elem(ENTRY, &fields));
     }
     for field in [UID, TRACK_NUMBER] {
         invalid(elem(ENTRY, &elem(field, &[2])));
@@ -166,7 +174,7 @@ fn fail_closed_for_layout_truncation_and_limits() {
         read(&doc(&entry(
             1,
             1,
-            &elem(VOID, &[]).repeat(MAX_CHILDREN - 1)
+            &elem(VOID, &[]).repeat(MAX_CHILDREN - 2)
         ))),
         Err(NotProven::Limit)
     );

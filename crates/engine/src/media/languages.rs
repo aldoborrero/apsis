@@ -2,6 +2,9 @@
 //! a missing language, region or disposition. The raw observations stay in
 //! the inventory, including both names and the spelling of specific tags.
 
+#[cfg(unix)]
+pub mod projection;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
@@ -88,6 +91,12 @@ struct Declarations {
     scripts: BTreeSet<String>,
 }
 
+fn unspecified_language(base: &str) -> bool {
+    ["und", "mul", "mis", "zxx"]
+        .iter()
+        .any(|s| base.eq_ignore_ascii_case(s))
+}
+
 impl Declarations {
     // Read language[-Script][-REGION]. More elaborate tags are preserved
     // verbatim and sent to review, not rewritten to this supported subset.
@@ -105,10 +114,7 @@ impl Declarations {
             findings.review("invalid_iso639");
             return;
         }
-        if ["und", "mul", "mis", "zxx"]
-            .iter()
-            .any(|s| base.eq_ignore_ascii_case(s))
-        {
+        if unspecified_language(base) {
             findings.review("unspecified_language");
             return;
         }
@@ -339,21 +345,28 @@ fn flag_roles(
     titles: &BTreeSet<Role>,
     f: &mut Findings,
 ) -> BTreeSet<Role> {
+    assess_roles(titles, f, |_, mkv, probe, f| {
+        let mkv_raw = props.and_then(|p| if mkv.is_empty() { None } else { p.get(mkv) });
+        let mkv_bit = mkv_raw.and_then(Value::as_bool);
+        let ff_raw = disposition.and_then(|d| d.get(probe));
+        let ff_bit = ff_raw.and_then(super::inventory::disposition);
+        if (mkv_raw.is_some() && mkv_bit.is_none()) || (ff_raw.is_some() && ff_bit.is_none()) {
+            f.review("invalid_role_flag");
+        }
+        [mkv_bit, ff_bit]
+    })
+}
+
+fn assess_roles(
+    titles: &BTreeSet<Role>,
+    f: &mut Findings,
+    mut bits: impl FnMut(Role, &str, &str, &mut Findings) -> [Option<bool>; 2],
+) -> BTreeSet<Role> {
     let mut roles = BTreeSet::new();
     // A title is contradicted only if every bit for that role reports false.
     let mut unknown = BTreeSet::new();
     for &(role, mkv, probe) in ROLE_FLAGS {
-        let mkv_raw = props.and_then(|p| if mkv.is_empty() { None } else { p.get(mkv) });
-        let mkv_bit = mkv_raw.and_then(Value::as_bool);
-        let ff_raw = disposition.and_then(|d| d.get(probe));
-        let ff_bit = ff_raw.and_then(Value::as_u64).and_then(|n| match n {
-            0 => Some(false),
-            1 => Some(true),
-            _ => None,
-        });
-        if (mkv_raw.is_some() && mkv_bit.is_none()) || (ff_raw.is_some() && ff_bit.is_none()) {
-            f.review("invalid_role_flag");
-        }
+        let [mkv_bit, ff_bit] = bits(role, mkv, probe, f);
         if mkv_bit.zip(ff_bit).is_some_and(|(m, p)| m != p) {
             f.conflict("flag_disagreement");
         }

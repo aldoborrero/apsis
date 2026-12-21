@@ -34,21 +34,42 @@ sel sga shn sid sma smj smn sms snk sog srn srr suk sus sux syc syr tem ter tet 
 tlh tli tmh tog tpi tsi tum tvl tyv udm uga umb vai vot wal war was xal yao yap zap zbl zen
 zgh zun zza yue cmn nan";
 
-pub(crate) fn canonical_base(code: &str) -> Option<&'static str> {
-    static ALIASES: LazyLock<BTreeMap<&str, &str>> = LazyLock::new(|| {
+// (canonical semantic base, bibliographic ISO 639-2 spelling, if known).
+fn language_codes() -> &'static BTreeMap<&'static str, (&'static str, Option<&'static str>)> {
+    static ALIASES: LazyLock<BTreeMap<&str, (&str, Option<&str>)>> = LazyLock::new(|| {
         let mut aliases = BTreeMap::new();
         for group in LANGUAGES.split_ascii_whitespace() {
-            let base = group.split_once(':').map_or(group, |(base, _)| base);
+            let base = group.split(':').next().unwrap();
+            // These three specific Chinese subtags extend the ISO 639-2 list above.
+            let bibliographic = group
+                .rsplit(':')
+                .next()
+                .filter(|v| !matches!(*v, "cmn" | "nan" | "yue"));
             for code in group.split(':') {
-                aliases.insert(code, base);
+                aliases.insert(code, (base, bibliographic));
             }
         }
         aliases
     });
+    &ALIASES
+}
+
+#[cfg(unix)]
+pub(super) fn bibliographic(code: &str) -> bool {
+    code.len() == 3
+        && language_codes()
+            .get(code.to_ascii_lowercase().as_str())
+            .and_then(|(_, b)| *b)
+            .is_some_and(|b| b.eq_ignore_ascii_case(code))
+}
+
+pub(crate) fn canonical_base(code: &str) -> Option<&'static str> {
     if !(2..=3).contains(&code.len()) {
         return None;
     }
-    ALIASES.get(code.to_ascii_lowercase().as_str()).copied()
+    language_codes()
+        .get(code.to_ascii_lowercase().as_str())
+        .map(|&(base, _)| base)
 }
 
 pub(super) fn region_subtag(s: &str) -> bool {
