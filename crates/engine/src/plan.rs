@@ -797,7 +797,7 @@ mod tests {
             ))
         };
         // mp4 can't mux PGS → conform drops it; mkv holds it → kept.
-        assert!(plan("x.mkv", &probe, &out("mp4")).subtitles.is_empty());
+        assert_eq!(plan("x.mkv", &probe, &out("mp4")).subtitles, []);
         assert_eq!(plan("x.mkv", &probe, &out("mkv")).subtitles.len(), 1);
     }
 
@@ -809,7 +809,7 @@ mod tests {
         };
         let p = plan("x.mkv", &probe, &profile(HEVC));
         assert!(p.compliant && p.should_skip);
-        assert!(p.reasons.is_empty());
+        assert_eq!(p.reasons, []);
         assert_eq!(p.video.action, VideoAction::Copy);
     }
 

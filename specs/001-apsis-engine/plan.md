@@ -82,7 +82,7 @@ A Cargo **workspace** holds all four crates from day one (foundation-first); onl
 ```text
 Cargo.toml                      # [workspace] members = the four crates below
 crates/
-├── apsis-engine/               # ← implemented in this spec
+├── engine/               # ← implemented in this spec
 │   ├── Cargo.toml
 │   ├── src/
 │   │   ├── lib.rs              # public API re-exports
@@ -101,9 +101,9 @@ crates/
 │       ├── plan_oracle.rs     # SC-001: parity vs ported Python fixtures
 │       ├── golden_cmd.rs      # SC-002: exact arg vector per backend
 │       └── fixtures/          # ffprobe JSON + expected plans/commands (Python suite)
-├── apsis-common/              # STUB — NATS wrapper, telemetry, error types (spec 002/003)
-├── apsis-coordinator/         # STUB — scan / reconcile / enqueue (spec 002)
-└── apsis-worker/              # STUB — run / verify / replace, backends (spec 002/003)
+├── common/              # STUB — NATS wrapper, telemetry, error types (spec 002/003)
+├── coordinator/         # STUB — scan / reconcile / enqueue (spec 002)
+└── worker/              # STUB — run / verify / replace, backends (spec 002/003)
 ```
 
 **Structure Decision**: **foundation-first with a full workspace.** All four crates

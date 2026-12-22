@@ -91,7 +91,11 @@ fn split_userinfo(url: &str) -> Option<(String, String, String)> {
     if user.is_empty() || pass.is_empty() {
         return None;
     }
-    Some((format!("{scheme}://{host}"), user.to_string(), pass.to_string()))
+    Some((
+        format!("{scheme}://{host}"),
+        user.to_string(),
+        pass.to_string(),
+    ))
 }
 
 fn pull_config(tuning: &ConsumerTuning) -> pull::Config {

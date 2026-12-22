@@ -2,6 +2,7 @@
   description = "pyflows — media transcode engine packaged as an Unmanic plugin (VAAPI HEVC)";
 
   inputs = {
+    crane.url = "github:ipetkov/crane";
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
     blueprint = {
       url = "github:numtide/blueprint";
@@ -19,10 +20,14 @@
     };
   };
 
-  outputs = inputs:
+  outputs =
+    inputs:
     inputs.blueprint {
       inherit inputs;
       prefix = "nix/";
-      systems = ["x86_64-linux" "aarch64-linux"];
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
     };
 }
