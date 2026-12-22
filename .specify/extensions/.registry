@@ -8,6 +8,11 @@
       "enabled": true,
       "priority": 10,
       "registered_commands": {
+        "pi": [
+          "speckit.adrkit.context",
+          "speckit.adrkit.check",
+          "speckit.adrkit.draft"
+        ],
         "claude": [
           "speckit.adrkit.context",
           "speckit.adrkit.check",
