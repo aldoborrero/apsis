@@ -19,6 +19,7 @@ pkgs.mkShell {
       ffmpeg-full
 
       r.toolchain
+      (import ./packages/adrkit args)
 
       # Local dev orchestration: `process-compose up` starts a JetStream NATS for
       # the coordinator/worker and their integration tests (see process-compose.yaml).

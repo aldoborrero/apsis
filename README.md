@@ -225,6 +225,8 @@ until that cutover. See [`specs/`](specs/) for per-feature detail and
 
 ## Development
 
+Before planning architectural changes, consult the [architecture decision records](docs/adr/README.md).
+
 ```bash
 nix develop                                        # dev shell with all tooling
 cargo test --workspace                             # unit + integration tests
