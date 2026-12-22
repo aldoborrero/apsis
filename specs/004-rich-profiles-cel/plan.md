@@ -92,7 +92,7 @@ specs/004-rich-profiles-cel/
 
 ```text
 crates/
-├── apsis-engine/                      # the reference planner (→ apsis-planner later; out of scope)
+├── engine/                      # the reference planner (→ apsis-planner later; out of scope)
 │   └── src/
 │       ├── config.rs                  # EXTEND: Profile fields (quality-as-mode, preset, max_resolution,
 │       │                              #         crop, custom_args, audio.transcode/add_mono/max_channels/
@@ -108,7 +108,7 @@ crates/
 │       │   subtitles.rs               #         order, conform, resolution, audio transcode) + failsafe
 │       └── command.rs                 # EXTEND: materialize new plan fields into ffmpeg (preset/scale/
 │                                      #         crop/audio-encode/metadata) per backend
-└── apsis-coordinator/
+└── coordinator/
     └── src/reconcile.rs               # WIRE: call resolve_effective_profile(base, rules, probe) before plan()
 
 tests/  (in-crate #[cfg(test)] + golden fixtures under apsis-engine)

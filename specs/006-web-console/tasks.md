@@ -9,7 +9,7 @@ writes only spec 005 control intents; no config editing; no visual graph/editor.
 
 ## Phase 1: Foundational (blocks all stories) — de-risk the build first
 
-- [x] T001 `crates/apsis-web/` skeleton: `Cargo.toml` with `leptos` (`ssr`/`hydrate` features)
+- [x] T001 `crates/web/` skeleton: `Cargo.toml` with `leptos` (`ssr`/`hydrate` features)
   + `leptos_axum` + `axum` + `[package.metadata.leptos]`; add to the workspace members. A
   hello-world Leptos app (`app.rs`) that SSR-renders and hydrates.
 - [x] T002 Nix/build spike: flake dev shell gains `cargo-leptos` + `wasm32-unknown-unknown`;

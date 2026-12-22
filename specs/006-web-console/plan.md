@@ -65,7 +65,7 @@ specs/006-web-console/
 ### Source Code
 
 ```text
-crates/apsis-web/
+crates/web/
 ├── Cargo.toml           # leptos features (ssr, hydrate) + [package.metadata.leptos]
 ├── src/
 │   ├── main.rs          # [ssr] the axum + leptos_axum server; NATS client in AppState; auth mw

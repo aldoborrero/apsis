@@ -7,8 +7,8 @@ repository.workspace = true
 description = "apsis worker: run / verify / replace, backends"
 
 [dependencies]
-apsis-common = { path = "../apsis-common" }
-apsis-engine = { path = "../apsis-engine" }
+apsis-common = { path = "../common" }
+apsis-engine = { path = "../engine" }
 async-nats = "0.42"
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18", default-features = false, features = ["http-listener"] }
@@ -33,7 +33,7 @@ ulid = "1"
 [dev-dependencies]
 # Enable the shared clip generators for the worker's unit + integration tests only
 # (off in a normal build, so they never ship in the binary).
-apsis-common = { path = "../apsis-common", features = ["testkit"] }
+apsis-common = { path = "../common", features = ["testkit"] }
 
 [lints]
 workspace = true

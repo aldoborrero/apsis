@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/apsis-cli",
-    "crates/apsis-engine",
-    "crates/apsis-common",
-    "crates/apsis-coordinator",
-    "crates/apsis-worker",
-    "crates/apsis-web",
+    "crates/cli",
+    "crates/engine",
+    "crates/common",
+    "crates/coordinator",
+    "crates/worker",
+    "crates/web",
 ]
 
 [workspace.package]

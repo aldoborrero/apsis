@@ -1,66 +1,63 @@
-{
-  inputs,
-  pkgs,
-  ...
-}: let
-  inherit (pkgs) lib;
-
-  fenix = inputs.fenix.packages.${pkgs.system};
-  # Same toolchain as the dev shell: stable + the wasm32 std the hydrate bundle needs.
-  rustToolchain = fenix.combine [
-    fenix.stable.toolchain
-    fenix.targets.wasm32-unknown-unknown.stable.rust-std
-  ];
-  rustPlatform = pkgs.makeRustPlatform {
-    cargo = rustToolchain;
-    rustc = rustToolchain;
-  };
-
-  # The whole workspace is the build input (cargo-leptos compiles the SSR bin from it), minus
-  # the build/VCS dirs so a doc edit doesn't invalidate the derivation.
-  src = lib.cleanSourceWith {
-    src = ../../..;
-    filter = path: _type: let
-      base = baseNameOf path;
-    in
-      base != "target" && base != ".git" && !(lib.hasInfix "/target/" path);
-  };
-in
-  rustPlatform.buildRustPackage {
+{ inputs, pkgs, ... }@args:
+let
+  r = import ../../rust.nix args;
+  build = r.common // {
     pname = "apsis-web";
-    version = "0.0.0";
-    inherit src;
-
-    cargoLock.lockFile = ../../../Cargo.lock;
-
-    # cargo-leptos drives two cargo builds (native SSR bin + wasm hydrate bundle); the CLI
-    # version must match the `wasm-bindgen` crate pin in apsis-web/Cargo.toml.
-    nativeBuildInputs = [
-      pkgs.cargo-leptos
-      pkgs.binaryen
-      pkgs.wasm-bindgen-cli
+  };
+  # cargo-leptos 0.3 builds the server in target/ and the client in
+  # target/front/. Match both release invocations without running bindgen,
+  # the CSS pipeline or wasm-opt on Crane's dummy workspace.
+  cargoArtifacts = r.crane.buildDepsOnly (
+    build
+    // {
+      doCheck = false;
+      buildPhaseCargoCommand = ''
+        cargo build --locked --release -p apsis-web --bin apsis-web --no-default-features --features ssr
+        cargo build --locked --release -p apsis-web --lib --no-default-features --features hydrate \
+          --target wasm32-unknown-unknown --target-dir target/front
+      '';
+    }
+  );
+in
+r.crane.mkCargoDerivation (
+  build
+  //
+    r.packageSource
+      [ ../../../crates/engine ../../../crates/common ../../../crates/web ]
+      [
+        ../../../crates/web/style
+        (pkgs.lib.fileset.maybeMissing ../../../crates/web/public)
+      ]
+  // {
+    inherit cargoArtifacts;
+    # Keep buildPackage's reference cleanup without its Cargo JSON installer:
+    # cargo-leptos produces two outputs, and panic paths can retain all vendors.
+    disallowedReferences = [
+      r.common.cargoVendorDir
+      r.toolchain
     ];
-
-    buildPhase = ''
-      runHook preBuild
-      cargo leptos build --release -vv
-      runHook postBuild
+    nativeBuildInputs = r.webTools ++ [
+      r.crane.removeReferencesToVendoredSourcesHook
+      r.crane.removeReferencesToRustToolchainHook
+    ];
+    # Separate invocations keep two nested Cargo processes from each taking NIX_BUILD_CORES.
+    buildPhaseCargoCommand = ''
+      cargo leptos build --release --cargo-frozen --frontend-only
+      cargo leptos build --release --cargo-frozen --server-only
     '';
-
-    # cargo-leptos runs its own build; the standard cargo test hook would rebuild differently.
-    doCheck = false;
-
-    installPhase = ''
-      runHook preInstall
-      mkdir -p $out/bin $out/share/apsis-web
-      install -Dm755 target/release/apsis-web $out/bin/apsis-web
-      cp -r target/site $out/share/apsis-web/site
-      runHook postInstall
+    installPhaseCommand = ''
+      install -Dm755 target/release/apsis-web "$out/bin/apsis-web"
+      pkg=target/site/pkg/apsis-web
+      test -s "$pkg.css"
+      grep -qw hydrate "$pkg.js"
+      test "$(od -An -tx1 -N4 "$pkg.wasm" | tr -d ' ')" = 0061736d
+      mkdir -p "$out/share/apsis-web"
+      cp -R target/site "$out/share/apsis-web/site"
     '';
-
     meta = {
-      description = "apsis operator console — a Leptos read-mostly UI over the spec 005 control protocol";
+      description = "Apsis Leptos operator console and browser assets";
       mainProgram = "apsis-web";
-      platforms = lib.platforms.linux;
+      platforms = pkgs.lib.platforms.linux;
     };
   }
+)
