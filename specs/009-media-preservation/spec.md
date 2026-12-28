@@ -46,7 +46,7 @@ Check equal track counts with swapped identities, changed order, identical title
 
 - **FR-001**: Each manifest MUST identify its observation, track identities, order, original and alternate audio, accessibility signals, subtitles, chapters, attachments and coverage gaps.
 - **FR-002**: Comparison MUST distinguish equal within scope, different and indeterminate. It MUST locate each reported difference and disclose truncation.
-- **FR-003**: A trial MUST bind each permitted change to the intended source, track, field, previous value and requested value. An omitted or additional change MUST veto the trial.
+- **FR-003**: A trial MUST bind each permitted change to the intended source, track, field, previous value and requested value. An omitted or additional semantic change MUST veto the trial. Evaluate structural differences separately under FR-006.
 - **FR-004**: A metadata-only trial MUST compare payloads, packet order, timing and counts per track separately from container properties. Missing proof or an incomplete difference set MUST veto it.
 - **FR-005**: Comparison MUST NOT mutate either input or authorize replacement, including when all observations agree.
 - **FR-006**: Report structural changes separately. Only documented, verified differences in top-level padding or relocated index references to the same targets may be tolerated in a metadata trial. Unknown elements, internal padding changes and unverifiable references MUST NOT be ignored.

@@ -22,7 +22,7 @@ These six drafts describe the remaining work after [Foundations](https://github.
 
 ## Working on one feature
 
-Start with 007. From the repository root, select the feature in the environment that launches the agent; the feature pointer is local to each checkout.
+Start with the [007 plan](007-media-intelligence/plan.md) and [implementation tasks](007-media-intelligence/tasks.md). These are drafts; the remaining five features have specifications only. From the repository root, select the feature in the environment that launches the agent; the feature pointer is local to each checkout.
 
 ```sh
 export SPECIFY_FEATURE_DIRECTORY=specs/007-media-intelligence

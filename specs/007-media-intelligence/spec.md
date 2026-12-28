@@ -28,7 +28,6 @@ A curator needs to see every item, including streams that only one inspection so
 
 1. **Given** different source orderings, **When** inspecting, **Then** retain both orderings and only pair tracks with unique corroboration in both directions.
 2. **Given** two indistinguishable candidates, **When** reporting the inventory, **Then** list both and explain the ambiguity without choosing one.
-
 3. **Given** a preferred dub and conflicting claims about the original, **When** their order changes, **Then** preserve the claims by identity and request review rather than selecting the first track.
 
 ### User Story 2 - Understand Spanish variants (Priority: P2)
