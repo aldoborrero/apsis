@@ -1,6 +1,6 @@
 # Implementation Plan: Bounded Matroska observation
 
-**Branch**: `feat/008-matroska-reader` | **Date**: 2026-12-28 | **Spec**: [008](spec.md)
+**Branches**: `feat/008-matroska-reader` (lab), `feat/008-physical-evidence` (engine) | **Date**: 2026-12-28 | **Spec**: [008](spec.md)
 
 **Input**: `main` at `4612e67` (007) and the [pinned experimental reader](https://github.com/aldoborrero/apsis/tree/e66544d2f4790b91624320c335f74debb7cbf87c/crates/engine/src/media/validation). They are **not** the same code. The released inventory checks a document header and calls two tools. The reader under study also walks the whole Segment for physical track evidence. No claim about accelerating the released CLI follows from this work.
 
@@ -29,7 +29,13 @@ Measure the reference before touching the traversal. First remove the aggregate 
 
 ## Project Structure
 
-`specs/008-matroska-reader/lab/` contains the Linux driver and synthetic controls. [Research](research.md) records baselines and caveats; [data model](data-model.md) separates physical and effective values. [Tasks](tasks.md) separates laboratory, implementation and rollout gates. Later engine work belongs under `crates/engine/src/media/`, not the legacy planner or worker.
+`specs/008-matroska-reader/lab/` contains the Linux driver and synthetic controls. [Research](research.md) records baselines and caveats; [data model](data-model.md) separates physical and effective values. [Tasks](tasks.md) separates laboratory, implementation and rollout gates. The engine operation lives in `crates/engine/src/media/reader.rs` with private range and envelope helpers, not in the legacy planner or worker.
+
+## Engine boundary review (T007, 2026-12-28)
+
+Reuse the existing Apsis physical observation code from `e66544d`, narrowing it to a Unix library operation in `apsis-engine`. This is the same domain-specific engine boundary as 007, not new scheduler infrastructure. It establishes only facts missing from the probes: actual field presence, unique addressing, and complete traversal of supported outer envelopes. Keep codec metadata, inventory and policy with their existing owners. No general EBML API, new demuxer, planner, CLI invocation or background work. This limited reuse is consistent with Principle II and ADR-0001; no principle is amended. A broader parser or enabling an automatic scan requires separate review.
+
+Use the streaming traversal with split reads as the conservative control. The grouped candidate stays in the lab because dispersed performance was inconclusive. Measure the engine against the pinned reader before changing this selection. See the [engine budgets](contracts/observation.md#engine-budgets) for additional refusal conditions.
 
 ## Complexity Tracking
 

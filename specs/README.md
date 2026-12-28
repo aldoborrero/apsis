@@ -1,6 +1,6 @@
 # Media integration roadmap
 
-These six drafts describe the remaining work after [Foundations](https://github.com/aldoborrero/apsis/pull/10) and [Spec Kit integration](https://github.com/aldoborrero/apsis/pull/11). They are requirements for review, not a record of completed implementation or permission to operate on a library.
+These six specifications describe the integration work after [Foundations](https://github.com/aldoborrero/apsis/pull/10) and [Spec Kit integration](https://github.com/aldoborrero/apsis/pull/11). They are requirements for review, not a record of completed implementation or permission to operate on a library.
 
 | Order | User outcome | Depends on | Starting evidence in [PR #9](https://github.com/aldoborrero/apsis/pull/9) |
 | --- | --- | --- | --- |
@@ -22,10 +22,10 @@ These six drafts describe the remaining work after [Foundations](https://github.
 
 ## Working on one feature
 
-Start with the [007 plan](007-media-intelligence/plan.md) and [implementation tasks](007-media-intelligence/tasks.md). These are drafts; the remaining five features have specifications only. From the repository root, select the feature in the environment that launches the agent; the feature pointer is local to each checkout.
+The [007 inventory](007-media-intelligence/tasks.md) and [008 engine reader](008-matroska-reader/tasks.md) have separate boundaries. The [008 measurements](008-matroska-reader/research.md) do not describe the cost of the 007 CLI. The next feature to plan is [009 preservation](009-media-preservation/spec.md). From the repository root, select the feature in the environment that launches the agent; the feature pointer is local to each checkout.
 
 ```sh
-export SPECIFY_FEATURE_DIRECTORY=specs/007-media-intelligence
+export SPECIFY_FEATURE_DIRECTORY=specs/009-media-preservation
 .specify/scripts/bash/check-prerequisites.sh --paths-only
 ```
 

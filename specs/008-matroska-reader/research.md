@@ -34,9 +34,39 @@ Seven trials per variant and geometry, rotating variant order. Values are median
 
 The grouped variant met the request and warm-time targets (24–25% fewer calls and 30% less warm time at 4,096 children). It still made 257 large jumps on the dispersed fixture. The 11.6% increase under the eviction hint triggered a follow-up with 21 isolated trials per variant: reference 40.022 ms, streaming 40.252 ms, grouped 42.989 ms (+7.4%). The warm medians were 0.457, 0.439 and 0.338 ms. Both hinted runs were slower for grouping; neither establishes causality or a remote speedup. The follow-up does not erase the first result.
 
-## Correctness and remaining work
+## Initial lab correctness and remaining work
 
 - Both candidates accepted the valid 4,097-child case rejected by the old global cap. Both rejected late duplicate Tracks and Info even after the old cutoff, unsupported size encodings, truncated boundaries and mismatched identities.
 - Checked one below, exactly at and one above each of the four new direct-child budgets. The streaming state retains one Tracks view, not a growing list. This does not certify total memory across nested parsing.
 - All 15 historical fixture hashes matched. Both candidates agreed with the original on ordered physical evidence or refusal: 11 observations and four refusals (two live/unknown-size and two truncated). Damaged `test7` still yields outer metadata; the damage is not disproved.
-- Before integration, validate the full nested and retained-memory budgets, cancellation, effective projection and behavior in the actual engine. Investigate sparse access separately. Preserve the controls and do not trade them for an unchecked fast path.
+- The initial lab did not test aggregate nested work, retained text, cancellation or the effective projection. These are exercised separately in the engine tests.
+
+## Integrated engine comparison — 2026-12-28
+
+Base `2da76ee`, same reference `e66544d`, Linux 6.18 WSL2 x86_64, local sparse fixtures on the filesystem reported as `ext2/ext3`. The four-way run used rustc 1.100.1 in the Nix development shell. Compare variants **within** this run, not absolute times against the older toolchain. Each variant processed the same fixture in rotating order, nine times per condition. A separate 21-round comparison repeated the 1 MiB spacing. `storage_bytes` is Linux process I/O accounting, not a disk or network trace.
+
+### Isolating spacing
+
+Each row below has 256 clusters, 1,056 logical requests, 1,056 traced file reads and 3,131 requested bytes in the integrated engine. Warm storage-byte medians were zero. Times are medians in milliseconds.
+
+| Header spacing | Warm wall | Warm process CPU | Hint wall | Hint storage bytes | Large jumps |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 64 B | 0.396 | 1.278 | 0.810 | 20,480 | 0 |
+| 4 KiB | 0.383 | 1.121 | 1.072 | 1,052,672 | 1 |
+| 64 KiB | 0.430 | 1.145 | 36.219 | 1,052,672 | 1 |
+| 1 MiB | 0.379 | 1.122 | 37.706 | 1,052,672 | 257 |
+
+Moving from 4 KiB to 64 KiB spacing increased hinted wall time roughly 34-fold without increasing requested or accounted bytes. The old 1 MiB jump counter alone misses this change. Locality matters even below its threshold. These sparse-file tests do not distinguish kernel readahead, host caching, device latency or filesystem effects; they cannot predict remote behavior.
+
+### Choice of traversal
+
+| Variant | 4,096 children: calls | Warm wall (ms) | Warm peak KiB | 1 MiB hint wall (ms), 9 rounds | 1 MiB hint wall (ms), 21 rounds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Reference | 16,404 | 6.239 | 2,448 | 38.464 | 36.394 |
+| Streaming lab | 16,404 | 5.900 | 2,388 | 36.293 | 37.946 |
+| Grouped lab | 12,309 | 4.383 | 2,388 | 39.025 | 37.685 |
+| Integrated engine | 16,404 | 6.002 | 2,492 | 37.706 | 37.858 |
+
+All four requested 49,175 bytes at 4,096 children. Grouping met the warm target, but did not resolve dispersed reads under the eviction hint. The earlier 11.6% regression was not reproduced at that magnitude. Retain the split-read streaming implementation for bounded work and correctness, **not** as a general speedup. It accepts 4,097 direct children without allocating a row per cluster. No automatic inventory scan, cache or abbreviated verification is enabled.
+
+The linked engine matched physical evidence or refusal on all 15 hash-checked fixtures and the synthetic comparison cases, with only the documented budget changes relative to the reference. Engine integration tests additionally cover nested count, requested bytes, retained text, cancellation, descriptor stability, language precedence and address matching. The full command sequence is in [quickstart.md](quickstart.md).
