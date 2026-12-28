@@ -195,6 +195,152 @@ with open(os.environ['LOG'], 'a') as log:
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
 
+    def inventory(self, path=None, **kw):
+        return self.call("inspect", "--inventory-v1", "--", path or self.media, **kw)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux procfs")
+    def test_media_admission_and_invocation_bounds(self):
+        self.call("inspect", "--inventory-v1", "--inventory-v1", self.media, error="usage", exit=2)
+        self.call("plan", "--inventory-v1", self.media, error="usage", exit=2)
+        mkv = self.bin / "mkvmerge"
+        doc = b"\x42\x82\x88matroska"
+        header = bytes.fromhex("1a45dfa3")
+        for body in [header+b"\xff"+doc, header+b"\x9b"+doc,
+                     header+b"\x96"+doc+doc, header+b"\x8d\xec\x8b"+doc,
+                     header+bytes.fromhex("5010")+doc.ljust(4100), b"not-ebml"+doc]:
+            self.media.write_bytes(body)
+            self.inventory(error="media_type", exit=5)
+        self.assertFalse(self.log.exists())
+        self.media.write_bytes(header+b"\x8b"+doc)
+        self.inventory(error="media_unavailable", exit=5)
+        for script, error in [("print('X' * (8 << 20))", "media_limit"),
+                              ("sys.stderr.write('X' * 65537)", "media_limit"),
+                              ("sys.stderr.write('private')", "media_failed"),
+                              ("sys.exit(1)", "media_failed")]:
+            mkv.write_text(f"#!{sys.executable}\nimport os,sys\n"
+                           "assert sys.argv[1:] == ['--output-charset','UTF-8','-J','/proc/self/fd/0']\n"
+                           "assert 'FFREPORT' not in os.environ and 'LOG' not in os.environ\n" + script)
+            mkv.chmod(0o700)
+            self.inventory(error=error, exit=5)
+        self.assertFalse(self.log.exists())  # second child never started
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux procfs")
+    def test_media_blocked_observation_is_not_partial_policy(self):
+        self.media.write_bytes(bytes.fromhex('1a45dfa38b428288') + b'matroska')
+        mkv = dict(container=dict(type='Matroska', supported=True, recognized=True),
+                   errors=[], warnings=['diagnostic'], tracks=[], attachments=[], chapters=[],
+                   global_tags=[], track_tags=[])
+        ff = dict(format=dict(format_name='matroska,webm'), streams=[], chapters=[])
+        def output(tool, text):
+            child = self.bin / tool
+            child.write_text(f'#!{sys.executable}\nprint({text!r})')
+            child.chmod(0o700)
+        output('mkvmerge', json.dumps(mkv))
+        output('ffprobe', json.dumps(ff))
+        r = self.inventory()
+        self.assertTrue(r['inventory']['blockers'])
+        self.assertEqual(set(r), {'input','mode','inventory','languages'})
+        output('mkvmerge', json.dumps(mkv | {'tracks': [{}] * 257}))
+        output('ffprobe', json.dumps(ff | {'streams': [{}] * 256}))
+        self.inventory(error='media_limit', exit=5)
+        output('ffprobe', json.dumps(ff))
+        output('mkvmerge', '{"tracks":[{"properties":{"track_name":"')  # truncated string, exit 0
+        self.inventory(error='media_metadata', exit=5)
+        output('mkvmerge', json.dumps(mkv))
+        for raw in ['{', json.dumps(ff | {'packets': []}), '{"streams":[],"streams":[]}']:
+            output('ffprobe', raw)
+            self.inventory(error='media_metadata', exit=5)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux procfs")
+    def test_inventory_cancellation_reaps_probe(self):
+        self.media.write_bytes(bytes.fromhex('1a45dfa38b428288') + b'matroska')
+        tool = self.bin / 'mkvmerge'
+        pid_file = self.root / 'child.pid'
+        tool.write_text(f'#!{sys.executable}\nimport os,time\n'
+                        f'with open({str(pid_file)!r}, "w") as f: print(os.getpid(), file=f)\n'
+                        'time.sleep(10)\n')
+        tool.chmod(0o700)
+        with subprocess.Popen([BINARY, 'inspect', '--inventory-v1', '--', self.media],
+                              cwd=self.root, env=self.env, stdout=subprocess.PIPE) as proc:
+            try:
+                deadline = time.monotonic() + 5
+                while not pid_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(pid_file.exists())
+                proc.terminate()
+                stdout, _ = proc.communicate(timeout=3)
+                self.assertEqual(proc.returncode, 5)
+                self.assertEqual(json.loads(stdout)['error']['code'], 'media_cancelled')
+                self.assertFalse(Path('/proc', pid_file.read_text().strip()).exists())
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux procfs")
+    def test_media_pinned_identity(self):
+        header = bytes.fromhex('1a45dfa38b428288') + b'matroska'
+        self.media.write_bytes(header)
+        alias = self.root / 'alias.mkv'
+        alias.symlink_to(self.media)
+        replacement = self.root / 'replacement.mkv'
+        replacement.write_bytes(header)
+        # A controlled child swaps only the synthetic caller-visible name. Its input
+        # FD remains on the original inode; accepting output from that FD is not enough.
+        for child in ['mkvmerge', 'ffprobe']:
+            alias.unlink()
+            alias.symlink_to(self.media)
+            (self.bin / 'mkvmerge').write_text(f'#!{sys.executable}\nprint("{{}}")')
+            (self.bin / 'mkvmerge').chmod(0o700)
+            target = self.bin / child
+            target.write_text(f'#!{sys.executable}\nimport os,sys\n'
+                              f'assert os.path.samefile(sys.argv[-1], {str(self.media)!r})\n'
+                              f'os.unlink({str(alias)!r}); os.symlink({str(replacement)!r}, {str(alias)!r})\n'
+                              'print("{}")')
+            target.chmod(0o700)
+            self.inventory(alias, error="source_changed", exit=5)
+        target = self.bin / 'mkvmerge'
+        time.sleep(0.01)  # distinguish ctime on coarse clocks
+        target.write_text(f'#!{sys.executable}\nimport os\np={str(self.media)!r}\ns=os.stat(p)\n'
+                          'with open(p,"r+b") as f: f.write(b"X")\n'
+                          'os.utime(p, ns=(s.st_atime_ns,s.st_mtime_ns))\nprint("{}")')
+        self.inventory(error="source_changed", exit=5)  # same inode, size and mtime
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux procfs")
+    def test_real_media_observation(self):
+        self.fake.unlink()
+        for name in ['ffprobe', 'mkvmerge']:
+            (self.bin / name).symlink_to(shutil.which(name))
+        def generate(argv):
+            subprocess.run(argv, cwd=self.root, stdin=subprocess.DEVNULL, check=True, timeout=12)
+        generate(['ffmpeg','-nostdin','-v','error','-f','lavfi','-i','color=size=16x16:rate=1',
+                  '-frames:v','1','-c:v','libvpx-vp9','-threads','1','-f','webm', 'disguised.mkv'])
+        self.inventory('disguised.mkv', error='media_type', exit=5)
+        self.assertEqual(self.call('inspect','disguised.mkv')['video']['codec'], 'vp9')
+        generate(['ffmpeg','-nostdin','-v','error','-f','lavfi','-i','anullsrc=r=8000:cl=mono',
+                  '-t','0.1','-threads','1','-c:a','flac','a.flac'])
+        title = 'Español · 日本語'
+        generate(['mkvmerge', '--command-line-charset', 'UTF-8', '-q', '-o', 'unicode.mkv',
+                  '--track-name', '0:'+title, 'a.flac'])
+        unicode_track, = self.inventory(self.root / 'unicode.mkv')['inventory']['tracks']
+        self.assertEqual(json.loads(unicode_track['mkvmerge'])['properties']['track_name'], title)
+        media = self.root / 'spanish.mkv'
+        generate(['mkvmerge', '-q', '-o', media, '--language', '0:spa',
+                  '--track-name', '0:Castellano', 'a.flac'])
+        before = (media.read_bytes(), media.stat().st_ctime_ns, set(self.root.iterdir()))
+        r = self.inventory(media)
+        self.assertEqual(r, self.inventory(media))
+        self.assertEqual((r['input'], r['mode']), (str(media), 'inventory_v1'))
+        inv = r['inventory']
+        self.assertEqual(inv['blockers'], [])
+        self.assertEqual(inv['source'], r['languages']['source'])
+        track, = inv['tracks']
+        evidence = r['languages']['by_uid'][track['uid']]
+        self.assertIsNone(evidence['region'])
+        self.assertEqual(evidence['inferred_variant'], 'es-ES')
+        self.assertEqual(evidence['state'], 'uncertain')
+        self.assertIn('mkvmerge', evidence['title_sources'])
+        self.assertEqual(before, (media.read_bytes(), media.stat().st_ctime_ns, set(self.root.iterdir())))
+
     def test_real_probe_is_read_only(self):
         self.fake.unlink()
         self.fake.symlink_to(shutil.which("ffprobe"))  # Nothing else (including ffmpeg) on CLI PATH.

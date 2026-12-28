@@ -11,10 +11,11 @@ name = "apsis"
 path = "src/main.rs"
 
 [dependencies]
+libc = "0.2"
 apsis-engine = { path = "../engine" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "signal", "time"] }
 toml = "0.8"
 
 [lints]

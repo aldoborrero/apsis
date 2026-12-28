@@ -1,11 +1,14 @@
 # `apsis inspect` y `apsis plan` — contrato local JSON v1
 
+For the opt-in Matroska inventory, see [Inventory v1](#inventory-v1). The basic inspection and planning behavior below is unchanged.
+
 `inspect` describe **lo que ve el motor** en un archivo. `plan` contesta **qué decidiría el planificador legacy** para ese archivo y un perfil explícito. Ambos son de solo lectura. Ni un resultado `noop` ni una acción `copy` certifican que sea seguro transformar el archivo. Esta especificación define la interfaz a implementar; no describe un escritor ni el protocolo distribuido.
 
 ## Invocación
 
 ```text
 apsis inspect [--] ARCHIVO
+apsis inspect --inventory-v1 [--] ARCHIVO
 apsis plan --config PERFILES.toml --profile NOMBRE [--] ARCHIVO
 ```
 
@@ -144,6 +147,24 @@ El plan no entrega mapas de pistas, rutas de salida, comandos, argumentos ejecut
 ```json
 {"schema_version":1,"command":"plan","ok":false,"error":{"code":"probe_timeout","message":"El probe superó el límite de 30 s."}}
 ```
+
+## Inventory v1
+
+`apsis inspect --inventory-v1 [--] FILE` is a separate, read-only Linux mode for a single regular Matroska file. It takes no profile or library. Plain `inspect` and `plan` still need only ffprobe. The Nix CLI package supplies both tools; Cargo users need trusted `mkvmerge` and `ffprobe` on PATH and Linux procfs.
+
+The CLI checks for one Matroska document type inside a finite header of at most 4,096 bytes. This is **not** a scan of all Segment children. It pins the source read-only and compares device, inode, size, mtime and ctime for the descriptor and both input names across observations. Each probe reads from the beginning via `/proc/self/fd/0`. The two probes run sequentially, each with a 30-second deadline, 8 MiB stdout and 64 KiB stderr ceilings. Even a successful exit with nonempty stderr fails this mode. More than 65,536 possible track/stream pairs fails before matching; results are never trimmed to force a unique match.
+
+The JSON v1 envelope uses `command: "inspect"`. On success `result` contains `input`, `mode: "inventory_v1"`, `inventory` and `languages`. Inspect both blocker lists before interpreting individual rows. `ok: true` means metadata was obtained, not that every track was identified or that the file is safe to change. The report contains private paths, titles and raw metadata; keep it out of shared logs.
+
+For example, `spa` and a title of `Castellano` without other uncertainty give this subset of a `languages.by_uid` entry:
+
+```json
+{"language":"es","region":null,"inferred_variant":"es-ES","state":"uncertain","reasons":["region_unconfirmed"]}
+```
+
+`title_sources` identifies tools reporting a title. Follow the [inventory contract](../specs/007-media-intelligence/contracts/inventory.md) to find the original observations. UIDs are decimal strings, not stream indices. An inferred variant is neither declared coverage nor an instruction to retag. This report does not select an original track, make policy decisions or verify preservation.
+
+Exit 2 and 3 retain their usage and input meanings. Exit 5 distinguishes unsupported format, source change, missing tools, diagnostics, invalid metadata, limits, timeout and cancellation. During capture, SIGINT or SIGTERM cancels the observation and the direct child is killed and reaped. Errors never include a partial inventory. The limits are not a sandbox for hostile media.
 
 ## Pruebas de aceptación de la implementación
 

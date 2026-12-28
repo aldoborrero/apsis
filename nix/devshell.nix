@@ -17,6 +17,7 @@ pkgs.mkShell {
       ruff
       mypy
       ffmpeg-full
+      mkvtoolnix-cli
 
       r.toolchain
       (import ./packages/adrkit args)
