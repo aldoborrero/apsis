@@ -8,7 +8,12 @@ use apsis_engine::{Profile, validate_rules};
 use crate::Error;
 
 // Keep OS strings until we can report a non-UTF-8 path as input/profile, not panic.
-type Arguments = (PathBuf, Option<(PathBuf, String)>);
+pub(super) enum Mode {
+    Inspect,
+    Inventory,
+    Plan(PathBuf, String),
+}
+type Arguments = (PathBuf, Mode);
 
 pub(super) fn arguments(
     command: Option<&str>,
@@ -21,9 +26,11 @@ pub(super) fn arguments(
     };
     let mut config = None;
     let mut name = None;
+    let mut inventory = false;
     let media = loop {
         let token = args.next().ok_or(Error::Usage)?;
         match token.to_str() {
+            Some("--inventory-v1") if !planning && !inventory => inventory = true,
             Some("--config") if planning && config.is_none() => {
                 config = Some(PathBuf::from(args.next().ok_or(Error::Usage)?));
             }
@@ -45,14 +52,16 @@ pub(super) fn arguments(
         return Err(Error::Usage);
     }
     let selected = if planning {
-        Some((config.ok_or(Error::Usage)?, name.ok_or(Error::Usage)?))
+        Mode::Plan(config.ok_or(Error::Usage)?, name.ok_or(Error::Usage)?)
+    } else if inventory {
+        Mode::Inventory
     } else {
-        None
+        Mode::Inspect
     };
     Ok((media.into(), selected))
 }
 
-fn local(path: &Path) -> bool {
+pub(super) fn local(path: &Path) -> bool {
     let Some(s) = path.to_str() else {
         return false;
     };

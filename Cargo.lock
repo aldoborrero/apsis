@@ -60,6 +60,7 @@ name = "apsis-cli"
 version = "0.0.0"
 dependencies = [
  "apsis-engine",
+ "libc",
  "serde",
  "serde_json",
  "tokio",

@@ -10,7 +10,7 @@ nix build .#apsis-cli   # bin/apsis; no daemon, NATS or host media tools require
 nix build .#apsis-web   # bin/apsis-web and share/apsis-web/site/{pkg,...}
 ```
 
-The CLI keeps its Cargo/Python contract tests. Its install check uses the installed wrapper with an empty `PATH` to inspect a temporary generated Matroska file via packaged `ffprobe`. The web package runs cargo-leptos, not a server-only Cargo build: it installs the SSR executable and checks CSS, JS hydration glue and the WASM magic bytes before copying the site. `wasm-bindgen-cli` is selected by the **exact** `wasm-bindgen` version in `Cargo.lock`, not nixpkgs' rolling CLI alias. A lock update without a matching packaged CLI should fail evaluation; don't change the crate or install an unpinned CLI to skirt that error.
+The CLI keeps its Cargo/Python contract tests. Its install check uses the installed wrapper with an empty `PATH` to inspect a temporary generated Matroska file with packaged `ffprobe` (basic mode) and `mkvmerge` plus `ffprobe` (`--inventory-v1`). The web package runs cargo-leptos, not a server-only Cargo build: it installs the SSR executable and checks CSS, JS hydration glue and the WASM magic bytes before copying the site. `wasm-bindgen-cli` is selected by the **exact** `wasm-bindgen` version in `Cargo.lock`, not nixpkgs' rolling CLI alias. A lock update without a matching packaged CLI should fail evaluation; don't change the crate or install an unpinned CLI to skirt that error.
 
 ## Checks without services
 

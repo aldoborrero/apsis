@@ -46,6 +46,7 @@ pub mod config;
 mod constants;
 pub mod error;
 pub mod ffmpeg;
+pub mod media;
 pub mod overrides;
 pub mod plan;
 pub mod probe;

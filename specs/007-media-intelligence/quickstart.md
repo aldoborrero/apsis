@@ -1,6 +1,6 @@
 # 007 validation guide
 
-These are acceptance steps for the future implementation, not evidence that the feature is present. Use the implementation checkout on Linux in `nix develop`, with no production credentials, live services or media mounts.
+These acceptance steps exercise only the read-only inventory. Use the implementation checkout on Linux in `nix develop`, with no production credentials, live services or media mounts.
 
 ## Check the design now
 
@@ -12,7 +12,7 @@ export SPECIFY_FEATURE_DIRECTORY=specs/007-media-intelligence
 
 Expect the plan and tasks to resolve and ADR-0001 to govern both paths. This checks applicability, not semantic compliance.
 
-## Exercise the implementation when available
+## Exercise the implementation
 
 ```sh
 cargo test --locked -p apsis-engine --test media_inventory
