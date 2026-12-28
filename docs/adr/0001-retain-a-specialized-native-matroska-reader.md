@@ -2,7 +2,8 @@
 schemaVersion: 0.2.0
 id: "0001"
 title: Retain a specialized native Matroska reader
-status: proposed
+status: accepted
+deciders: ["@aldoborrero"]
 date: 2026-12-22
 tags: [matroska, ebml, preservation]
 scope: component
@@ -16,6 +17,9 @@ affects:
 provenance:
   authoredBy: agent-drafted
   sourceArtifact: run_9ee45ced4b51/compare/informe.md
+  ratifiedBy: "@aldoborrero"
+review:
+  decidedAt: 2026-12-22T17:48:00Z
 ---
 
 # ADR-0001: Retain a specialized native Matroska reader
@@ -29,11 +33,14 @@ field in a probe result alone cannot answer that question.
 
 This records the 2026-12-21 comparison and the direction taken in
 [PR #9](https://github.com/aldoborrero/apsis/pull/9), not a claim that the
-reader has shipped on `main`. The record awaits maintainer ratification.
+reader has shipped on `main`.
 
 ## Decision
 
-Keep a bounded Rust reader for physical EBML evidence. Use `mkvmerge -J`
+Keep a bounded Rust reader only for physical EBML evidence that external tools
+cannot establish. This decision does not amend Principle II or authorize a
+broader parser. Resolve any required constitutional amendment separately
+before integrating the reader. Use `mkvmerge -J`
 and `ffprobe` for complementary inventories, not as proof of physical absence.
 Do not build a general demuxer. Keep physical presence, effective value,
 unvisited input and fields not exposed by a tool distinct.
