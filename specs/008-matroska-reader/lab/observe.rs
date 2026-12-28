@@ -5,6 +5,10 @@ use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::time::Instant;
 
+#[cfg(engine)]
+use apsis_engine::media;
+
+#[cfg(not(engine))]
 mod media {
     // Same field widths as the exchange model; no JSON, policy or editor.
     pub mod model {
@@ -45,6 +49,18 @@ fn count(start: usize, n: usize) {
     });
 }
 
+// Linux accounting for storage-layer bytes charged to this process. This
+// excludes cache hits and is not a measurement of remote or physical reads.
+fn storage_bytes() -> u64 {
+    std::fs::read_to_string("/proc/self/io")
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("read_bytes: "))
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let file = File::open(args.next().unwrap()).unwrap();
@@ -60,9 +76,14 @@ fn main() {
     if args.next().is_some() {
         source.inode ^= 1;
     }
+    let before = storage_bytes();
     let start = Instant::now();
+    #[cfg(not(engine))]
     let result = media::validation::physical::read_observation(&file, &source);
+    #[cfg(engine)]
+    let result = media::reader::read_observation(&file, &source, || false);
     let elapsed = start.elapsed().as_nanos();
+    let storage = storage_bytes().saturating_sub(before);
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     let peak = status
         .lines()
@@ -71,11 +92,31 @@ fn main() {
         .split_whitespace()
         .nth(1)
         .unwrap();
-    READS.with_borrow(|r| println!("{elapsed} {peak} {} {} {}", r.calls, r.bytes, r.jumps));
+    #[cfg(not(engine))]
+    READS.with_borrow(|r| {
+        println!(
+            "{elapsed} {peak} {} {} {} {storage}",
+            r.calls, r.bytes, r.jumps
+        )
+    });
+    #[cfg(engine)]
+    match &result {
+        Ok(o) => {
+            let stats = o.stats();
+            println!(
+                "{elapsed} {peak} {} {} {} {storage}",
+                stats.requests, stats.bytes, stats.large_jumps
+            );
+        }
+        Err(_) => println!("{elapsed} {peak} -1 -1 -1 {storage}"),
+    }
     // Compare all fields and exact UIDs outside the timed region. The caller
     // hashes this line and never includes raw titles in the results.
     match result {
+        #[cfg(not(engine))]
         Ok(o) => println!("ok {:?} {:?}", o.order, o.entries),
+        #[cfg(engine)]
+        Ok(o) => println!("ok {:?} {:?}", o.order(), o.entries()),
         Err(reason) => println!("{reason:?}"),
     }
 }

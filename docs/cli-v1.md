@@ -166,6 +166,12 @@ For example, `spa` and a title of `Castellano` without other uncertainty give th
 
 Exit 2 and 3 retain their usage and input meanings. Exit 5 distinguishes unsupported format, source change, missing tools, diagnostics, invalid metadata, limits, timeout and cancellation. During capture, SIGINT or SIGTERM cancels the observation and the direct child is killed and reaped. Errors never include a partial inventory. The limits are not a sandbox for hostile media.
 
+### Physical evidence boundary (008)
+
+The Unix engine method `media::reader::read_observation` is **not invoked** by `inspect`, `inspect --inventory-v1` or `plan`. Their JSON and cost model are unchanged. This library-only operation takes a caller-pinned regular file, its expected identity and a cancellation callback. It checks finite outer envelopes and exact track declarations, not packet contents, checksums, playability or edit safety. Callers must still validate path ownership and coordinate concurrent writers.
+
+A successful observation keeps physical declarations separate from effective language defaults and detects late duplicate track tables. Identity changes, cooperative cancellation, unreadable ranges, unsupported layouts and [budget overruns](../specs/008-matroska-reader/contracts/observation.md) yield no partial tracks. The [local lab](../specs/008-matroska-reader/quickstart.md) covers synthetic inputs and pinned historical test fixtures, not a production library or network storage.
+
 ## Pruebas de aceptación de la implementación
 
 Solo fixtures sintéticas CPU en directorio temporal; para temporización, bytes y fallos, sustituir `ffprobe` en el entorno de prueba por un doble controlado. Comparar objetos, códigos y tipos, no el texto humano o el orden de claves.

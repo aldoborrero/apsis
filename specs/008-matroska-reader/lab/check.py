@@ -18,8 +18,8 @@ def document(body):
 
 def verify(tmp, path, status, *, original=None):
     results = [observe(tmp / variant / "timing", path)[1:] for variant in VARIANTS]
-    ref, stream, grouped = results
-    assert stream == grouped, results
+    ref, stream, grouped, engine = results
+    assert stream == grouped == engine, results
     assert grouped[0] == status, (path.name, results)
     if original is None:
         assert ref == grouped, (path.name, results)

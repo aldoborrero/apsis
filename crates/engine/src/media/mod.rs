@@ -1,7 +1,9 @@
-//! Pure observations from two metadata captures of one pinned Matroska input.
-//! No file access, physical-absence claims, policy decisions or edit authority.
+//! Metadata inventory is pure; the separate Unix reader accepts an already
+//! open file for physical evidence. Neither makes policy or edit decisions.
 mod bindings;
 pub mod inventory;
 mod iso;
 pub mod languages;
 pub mod model;
+#[cfg(unix)]
+pub mod reader;

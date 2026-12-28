@@ -27,7 +27,49 @@ def source(name):
     return run("git", "show", f"{REF}:{MODULE}{name}.rs").decode()
 
 
+def build_engine(tmp):
+    # Use the caller's locked release build; do not silently fetch dependencies.
+    output = run(
+        "cargo",
+        "build",
+        "--offline",
+        "--locked",
+        "--release",
+        "-p",
+        "apsis-engine",
+        "--message-format=json",
+        "-j4",
+    )
+    artifacts = [json.loads(line) for line in output.splitlines()]
+    (lib,) = [
+        Path(f)
+        for a in artifacts
+        if a.get("target", {}).get("name") == "apsis_engine"
+        for f in a.get("filenames", [])
+        if f.endswith(".rlib")
+    ]
+    # Do not assume Cargo uses a single target/release/deps directory.
+    deps = sorted({Path(f).parent for a in artifacts for f in a.get("filenames", [])})
+    tmp.mkdir()
+    run(
+        "rustc",
+        "--edition=2024",
+        "-O",
+        "--cfg",
+        "engine",
+        "--extern",
+        f"apsis_engine={lib}",
+        *(f"-Ldependency={directory}" for directory in deps),
+        LAB / "observe.rs",
+        "-o",
+        tmp / "timing",
+    )
+    (tmp / "counts").symlink_to("timing")
+
+
 def build(tmp, variant):
+    if variant == "engine":
+        return build_engine(tmp)
     # The validation module also imports unrelated edit & preservation logic.
     # Take only the identity guard and error types; use the actual reader files.
     src = source("")
@@ -166,7 +208,7 @@ def calls(tmp, path):
     return sum(line.startswith("pread64(") for line in trace.read_text().splitlines())
 
 
-VARIANTS = ("reference", "stream", "grouped")
+VARIANTS = ("reference", "stream", "grouped", "engine")
 
 
 def measure(tmp, name, path, trials, expected):
@@ -186,9 +228,13 @@ def measure(tmp, name, path, trials, expected):
             bytes=values[4],
             jumps=values[5],
         )
+        if variant == "engine" and status != "ok":
+            # Never expose partial product stats on refusal.
+            row.update(calls=None, bytes=None, jumps=None)
         if not stale:
             row["pread64"] = calls(build_dir, path)
-            assert row["pread64"] == row["calls"], row
+            if row["calls"] is not None:
+                assert row["pread64"] == row["calls"], row
         rows[variant] = row
     if name != "above":
         assert len({row["digest"] for row in rows.values()}) == 1, rows
@@ -208,11 +254,11 @@ def measure(tmp, name, path, trials, expected):
                     rows[variant]["digest"],
                 ):
                     raise RuntimeError(f"{name}: inconsistent evidence")
-                samples[variant].append(metrics[:3])
+                samples[variant].append([*metrics[:3], metrics[6]])
         for key, series in samples.items():
             rows[key][cache] = dict(
                 zip(
-                    ("wall_ns", "process_cpu_ns", "peak_kib"),
+                    ("wall_ns", "process_cpu_ns", "peak_kib", "storage_bytes"),
                     map(statistics.median, zip(*series)),
                 )
             )
@@ -250,6 +296,8 @@ def main():
         for name, count, stride, suffix, expected in [
             ("dense16", 19, 64, b"", "ok"),
             ("dense256", 259, 64, b"", "ok"),
+            ("page256", 259, 4096, b"", "ok"),
+            ("gap256", 259, 65536, b"", "ok"),
             ("spread256", 259, MIB, b"", "ok"),
             ("below", 4095, 64, b"", "ok"),
             ("at", 4096, 64, b"", "ok"),

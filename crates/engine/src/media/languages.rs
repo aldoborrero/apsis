@@ -81,6 +81,18 @@ fn unspecified_language(base: &str) -> bool {
         .any(|s| base.eq_ignore_ascii_case(s))
 }
 
+/// Match the inventory's supported tag subset without assigning a default
+/// to a malformed preferred field. A well-formed unknown is not a fallback.
+#[cfg(unix)]
+pub(super) fn understood_tag(tag: &str, legacy: bool) -> bool {
+    if legacy && tag.len() != 3 {
+        return false;
+    }
+    let mut findings = Findings::default();
+    Declarations::default().observe(tag, legacy, &mut findings);
+    findings.reasons.is_empty() || unspecified_language(tag)
+}
+
 impl Declarations {
     // Read language[-Script][-REGION]. More elaborate tags are preserved
     // verbatim and sent to review, not rewritten to this supported subset.

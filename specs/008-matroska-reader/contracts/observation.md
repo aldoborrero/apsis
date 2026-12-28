@@ -18,4 +18,10 @@ On failure return **no tracks**, including when the file changed or a limit ran 
 | Direct header bytes requested | 720,896 | Limits the aggregate cost of unusually wide headers independently of the count |
 | Segment traversal state | One Tracks view, fixed singleton flags and counters, one 12-byte scratch area | Never store a row per cluster or allocate a payload-sized buffer |
 
-Retain the reference logical size ceiling of 1 TiB, other lists of 4,096, 256 tracks, 256 children per track and 4,096 bytes per text field. The header-byte budget is **not** a total file read limit. Product integration needs a separate bound across all nested reads and retained data, plus a cancellation mechanism. The lab records peak process RSS for comparison, not as proof of a hard allocator ceiling.
+Retain the reference logical size ceiling of 1 TiB, other lists of 4,096, 256 tracks, 256 children per track and 4,096 bytes per text field. The header-byte budget is **not** a total file read limit. The lab records peak process RSS for comparison, not as proof of a hard allocator ceiling.
+
+## Engine budgets
+
+In addition to the direct-child ceilings, the engine counts all non-Segment-child envelopes (including root and header) against 32,768 elements, all requested ranges against 2 MiB, and retained decoded text across the observation against 1 MiB. Charge before reading or copying. At most 256 records, their order and the bounded field lists are held alongside the text. These are input and retention bounds, not a byte-exact heap guarantee. The aggregate cutoffs deliberately reject pathological combinations of otherwise legal per-entry maxima. A limit is a refusal, never evidence of absence.
+
+Check cooperative cancellation before reads, between elements and before returning. A caller can supply a deadline or cancellation flag; a blocked filesystem call cannot be preempted by this synchronous API. On a short range read, cancellation, source mismatch or budget exhaustion discard the entire observation. The caller owns the read-only descriptor and path checks; a file identity tuple is not a content hash or filesystem snapshot.
