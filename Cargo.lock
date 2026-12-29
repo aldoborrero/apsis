@@ -128,9 +128,12 @@ dependencies = [
 name = "apsis-shadow"
 version = "0.0.0"
 dependencies = [
+ "async-nats",
+ "nix",
  "serde",
  "serde_json",
  "sha2",
+ "tokio",
 ]
 
 [[package]]

@@ -18,7 +18,7 @@ Phases 1–3 are code preparation only. Checkmarks do not indicate executed test
 - [ ] T006 [US1] Implement fail-closed startup, rechecks, child confinement and rollback lockout in `crates/shadow/src/main.rs`.
 - [ ] T007 [US1] Bind scoped publish, pull, lease and checkpoint permissions in `crates/shadow/src/broker.rs`; verify S1 with zero foreign effects before enabling inspection.
 
-T005 covers source preparation only; no red or green result has been observed. T006 is partial: the disabled entry point uses the library gate in `crates/shadow/src/safety.rs`; trusted evidence collection, actual child confinement and durable supervisor lockout are not implemented. T007 prepares closed operations, not a connected client or effective ACL proof. See the [S1 proposal](quickstart.md) before any separate decision.
+T005 covers source preparation only; no S1 result has been observed. T006 remains partial: the disabled entry point has no evidence provider. Linux `supervisor.rs` consumes a pinned one-shot record under exclusive lock, checks a zero-child cgroup policy and can confirm local emptiness without signalling or reaping. Trusted provisioning, continuous supervision, authorized cleanup of proven-owned processes, crash and confinement proofs are missing. T007 adds a single-role `transport.rs` adapter for an independently attested client, not connection bootstrap, a ledger store or effective ACL proof. No rehearsal, inspection or promotion. See the [S1 proposal](quickstart.md) before any separate decision.
 
 ## Phase 4 — US2 (P1, after S1 review)
 
