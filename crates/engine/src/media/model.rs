@@ -207,3 +207,89 @@ pub struct LanguageReport {
     pub by_uid: BTreeMap<TrackUid, TrackLanguage>,
     pub blockers: Vec<Blocker>,
 }
+
+/// Metadata scope only. Keep even blocked rows and both original sources by reference.
+#[derive(Clone, Copy)]
+pub struct Manifest<'a> {
+    pub inventory: &'a Inventory,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProofGap {
+    PacketPayloads,
+    TimingAndCues,
+    AttachmentBytes,
+    ChapterAndTagTrees,
+    DynamicHdrMetadata,
+}
+impl Manifest<'_> {
+    #[must_use]
+    pub const fn gaps(&self) -> [ProofGap; 5] {
+        use ProofGap::{
+            AttachmentBytes, ChapterAndTagTrees, DynamicHdrMetadata, PacketPayloads, TimingAndCues,
+        };
+        [
+            PacketPayloads,
+            TimingAndCues,
+            AttachmentBytes,
+            ChapterAndTagTrees,
+            DynamicHdrMetadata,
+        ]
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiffState {
+    Indeterminate,
+    Different,
+    NoObservedDifference,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Cutoff {
+    Depth,
+    Nodes,
+    Differences,
+    Bytes,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Subject {
+    Mkvmerge,
+    Ffprobe,
+    TrackOrder,
+    StreamOrder,
+    Unattributed,
+    Track(TrackUid),
+    Stream(TrackUid),
+    Selector(TrackUid),
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Part<'a> {
+    Field(&'a str),
+    Index(usize),
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Change {
+    Added,
+    Removed,
+    Changed,
+}
+/// Resolve non-JSON subjects (including entire rows) in the immutable pair.
+pub struct Difference<'a> {
+    pub subject: Subject,
+    pub path: Vec<Part<'a>>,
+    pub change: Change,
+    pub old: Option<&'a Value>,
+    pub new: Option<&'a Value>,
+}
+pub struct Comparison<'a> {
+    pub before: Manifest<'a>,
+    pub after: Manifest<'a>,
+    pub differences: Vec<Difference<'a>>,
+    pub state: DiffState,
+    pub truncated: bool,
+    pub cutoff: Option<Cutoff>,
+    pub blockers: Vec<(Side, BlockerCode, Option<TrackUid>, &'a str)>,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Side {
+    Before,
+    After,
+}

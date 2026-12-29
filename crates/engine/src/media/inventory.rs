@@ -927,7 +927,7 @@ fn valid_streams(
         .collect()
 }
 
-fn index_groups(streams: &[Stream]) -> Option<BTreeMap<&str, Vec<u32>>> {
+pub(super) fn index_groups(streams: &[Stream]) -> Option<BTreeMap<&str, Vec<u32>>> {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for s in streams {
         let ty = s

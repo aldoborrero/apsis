@@ -83,3 +83,34 @@ fn rejects_over_budget_without_returning_a_truncated_graph() {
         Err(InventoryError::CandidateLimit)
     );
 }
+
+#[test]
+fn duplicate_and_contested_selectors_cannot_supply_language() {
+    let mut inv=observe(&json!([{"id":0,"type":"audio","properties":{"uid":1,"codec_id":"A_OPUS","audio_channels":2}}]),&json!([{"index":0,"codec_type":"audio","codec_name":"opus","channels":2,"tags":{"language":"spa"}}])).unwrap();
+    assert!(matches!(inv.tracks[0].mapping, Mapping::Unique { .. }));
+    for mapping in [
+        Mapping::Unique {
+            global_index: 0,
+            type_index: 0,
+        },
+        Mapping::Ambiguous {
+            global_indices: vec![0],
+        },
+    ] {
+        let mut second = inv.tracks[0].clone();
+        second.uid = None;
+        second.mapping = mapping;
+        inv.tracks.push(second);
+        let r = analyze_languages(&inv);
+        assert_ne!(r.blockers, []);
+        assert!(r.by_uid.values().all(|l| l.probe_language.is_none()));
+        inv.tracks.pop();
+    }
+    inv.streams.push(inv.streams[0].clone());
+    assert!(
+        analyze_languages(&inv)
+            .by_uid
+            .values()
+            .all(|l| l.probe_language.is_none())
+    );
+}

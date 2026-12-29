@@ -14,13 +14,15 @@ Expect ADR-0001 to apply. Review the [contract](contracts/comparison.md) manuall
 
 ## After implementation
 
-These test targets are planned, not present in this documentation change. Use synthetic in-memory observations and disposable generated fixtures only. Do not run external encoders, create edited library copies or access production.
+Use synthetic in-memory observations and disposable generated fixtures only. Do not run external encoders, create edited library copies or access production.
 
 ```sh
 cargo test --locked -p apsis-engine --test media_preservation
 cargo test --locked -p apsis-engine --test preservation_trial
+cargo test --locked -p apsis-engine --lib --test media_inventory --test media_languages --test physical_reader
 cargo fmt --all -- --check
-nix build --no-link .#checks.x86_64-linux.engine-tests .#checks.x86_64-linux.clippy
+cargo clippy --locked -p apsis-engine --all-targets -- -D warnings
+nix build --no-link --cores 4 -j1 --builders '' --no-update-lock-file .#checks.x86_64-linux.engine-tests .#checks.x86_64-linux.clippy
 ```
 
 | Control | Required observation |

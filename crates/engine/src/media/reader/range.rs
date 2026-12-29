@@ -51,6 +51,10 @@ pub(super) struct View<'a> {
 }
 
 impl View<'_> {
+    pub(super) fn start(self) -> usize {
+        self.start
+    }
+
     pub(super) fn len(self) -> usize {
         self.len
     }
