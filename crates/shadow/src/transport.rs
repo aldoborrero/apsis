@@ -92,6 +92,7 @@ pub struct Session<'a> {
     flight: Option<InFlight>,
     witness: Option<(String, u64)>,
     published: bool,
+    exchanged: bool,
 }
 
 fn connected(client: &Client, id: u64, e: &Evidence<'_>) -> bool {
@@ -143,7 +144,18 @@ impl<'a> Session<'a> {
             flight: None,
             witness: None,
             published: false,
+            exchanged: false,
         })
+    }
+
+    // Paired preflight also checks the idle role before its peer can send.
+    pub(crate) fn ready(&self, current: &Permit<'_>, e: &Evidence<'_>, initial: bool) -> bool {
+        (!initial || !self.exchanged)
+            && self.flight.is_some() == e.delivery.is_some()
+            && self.gate.current(e)
+            && self.guard.check(current, e.now_s).is_some()
+            && connected(&self.client, current.client_id, e)
+            && Instant::now() < self.deadline
     }
 
     pub async fn exchange(
@@ -207,6 +219,7 @@ impl<'a> Session<'a> {
             }
             Receipt::FlushedOnly => (),
         }
+        self.exchanged = true;
         Some((self, result))
     }
 

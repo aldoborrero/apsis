@@ -3,11 +3,15 @@
 use serde::Deserialize;
 
 pub mod broker;
+#[cfg(target_os = "linux")]
+pub mod pair;
 pub mod safety;
 #[cfg(target_os = "linux")]
 pub mod supervisor;
 #[cfg(target_os = "linux")]
 pub mod transport;
+#[cfg(target_os = "linux")]
+pub mod witness;
 
 // Transition model only; not linked into the disabled executable.
 #[cfg(test)]
