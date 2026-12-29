@@ -78,7 +78,10 @@ fn next<'a>(rest: View<'a>, pos: usize, remaining: &mut usize) -> Result<(Elem<'
 }
 
 /// Traverse every direct child, retaining no row per cluster. Never follow `SeekHead`.
-pub(super) fn tracks_element(segment: View<'_>) -> Result<Elem<'_>> {
+pub(super) fn tracks_element<'a>(
+    segment: View<'a>,
+    mut layout: Option<&mut super::layout::Layout>,
+) -> Result<Elem<'a>> {
     let mut remaining = 720_896;
     let mut clusters = 0;
     let mut metadata = 0;
@@ -103,6 +106,9 @@ pub(super) fn tracks_element(segment: View<'_>) -> Result<Elem<'_>> {
             return Err(NotProven::MetadataLimit);
         }
         metadata += 1;
+        if let Some(l) = layout.as_deref_mut() {
+            l.observe(segment, e, clusters)?;
+        }
         match e.id {
             SEEK_HEAD if heads < 2 => heads += 1,
             VOID | 0x1254_c367 => (),

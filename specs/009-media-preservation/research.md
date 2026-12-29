@@ -23,3 +23,11 @@
 **Decision:** use explicit expected changes rather than running policy inside the comparison. Compare each physical observation with its own inventory before evaluating a trial. Require separate content proof for opaque sections even when header observations agree.
 
 **Reason:** PR #9's copy validator also checks edit planning and a second pass. Those belong to later specs. 008 skips opaque bodies and index targets by design; it cannot prove them unchanged. Fail closed if the available witnesses are insufficient.
+
+## Implementation baseline (T001)
+
+At `5ed766e`, 007 bounds each probe at 8 MiB stdout and 64 KiB stderr and each association graph at 65,536 candidate pairs. Neither the product (especially with an empty side) nor JSON byte size bounds paired traversal, path retention or diagnostics tightly enough. Keep all four independent inclusive comparison ceilings; a valid 007 inventory can still exhaust 009. Reject the prototype’s unbounded key union, string paths and recursive equality on unchecked trees.
+
+## Integrated 008 gate (T009)
+
+At `5ed766e`, `read_observation` brackets positional reads with single-link regular-file identity checks. `TrackObservation::matches_inventory` checks source, blockers, exact UID set, raw kind and optional number, **not** sequence, field equivalence, packets, index targets, checksums or skipped bytes. The integrated physical reader regression suite passed. ADR-0001 governs: reuse its finite envelope traversal and bounds, never follow a pointer. The trial needs explicit independent packet rows and endpoints. For structure, observe limited ranges during that same walk and compare the complementary bytes directly on the two pinned descriptors. Unsupported layouts and missing witnesses remain vetoes; no general demuxer, collector or new CLI mode.

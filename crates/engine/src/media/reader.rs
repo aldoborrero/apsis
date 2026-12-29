@@ -1,7 +1,9 @@
 //! Physical Matroska declarations, not a demuxer or a preservation verdict.
 //! Only supported finite outer envelopes are walked. Cluster payloads, codec
-//! data, checksums and index targets are opaque. See ADR-0001 and spec 008.
+//! data, checksums and index targets are opaque to the public 008 observation.
+//! A separate internal 009 visitor records bounded ranges; it never seeks via an index.
 mod ebml;
+pub(super) mod layout;
 mod range;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -230,7 +232,10 @@ impl PhysicalTrack {
     }
 }
 
-fn track(entry: View<'_>) -> Result<(TrackUid, PhysicalEntry)> {
+fn track(
+    entry: View<'_>,
+    mut layout: Option<&mut layout::Layout>,
+) -> Result<(TrackUid, PhysicalEntry)> {
     let fields = elements_with_limit(entry, MAX_CHILDREN)?;
     let uid = entry_uid(&fields)?;
     let number = uint(one(&fields, TRACK_NUMBER)?.data)?;
@@ -241,6 +246,9 @@ fn track(entry: View<'_>) -> Result<(TrackUid, PhysicalEntry)> {
     let mut out = PhysicalTrack::default();
     let mut seen = BTreeSet::new();
     for e in fields {
+        if let Some(l) = layout.as_deref_mut() {
+            l.field(uid, e)?;
+        }
         match e.id {
             // Known repeatable children not used as evidence.
             VOID | 0x41e4 | 0x003b_4040 | 0x0026_b240 | 0x6fab | 0x6624 => (),
@@ -286,7 +294,7 @@ fn track(entry: View<'_>) -> Result<(TrackUid, PhysicalEntry)> {
     ))
 }
 
-fn stable(file: &File, source: &SourceIdentity) -> Result<()> {
+pub(super) fn stable(file: &File, source: &SourceIdentity) -> Result<()> {
     let m = file.metadata().map_err(|_| NotProven::SourceMismatch)?;
     let ns = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);
     if !m.is_file()
@@ -315,7 +323,16 @@ pub fn read_observation(
     source: &SourceIdentity,
     cancelled: impl Fn() -> bool,
 ) -> Result<TrackObservation> {
-    let reader = Reader::new(file, &cancelled);
+    observe(file, source, &cancelled, None)
+}
+
+pub(super) fn observe(
+    file: &File,
+    source: &SourceIdentity,
+    cancelled: &dyn Fn() -> bool,
+    mut layout: Option<&mut layout::Layout>,
+) -> Result<TrackObservation> {
+    let reader = Reader::new(file, cancelled);
     reader.check()?;
     stable(file, source)?;
     if !(1..=MAX_FILE).contains(&source.size) {
@@ -324,7 +341,7 @@ pub fn read_observation(
     let len = usize::try_from(source.size).map_err(|_| NotProven::Limit)?;
     let (header, segment) = document(reader.root(len))?;
     check_header(&header)?;
-    let tracks = tracks_element(segment.data)?;
+    let tracks = tracks_element(segment.data, layout.as_deref_mut())?;
     let mut numbers = BTreeSet::new();
     let mut order = Vec::new();
     let mut out = BTreeMap::new();
@@ -332,14 +349,14 @@ pub fn read_observation(
         reader.check()?;
         match e.id {
             VOID => continue,
-            CRC if e.pos == 0 && e.data.len() == 4 => continue,
+            CRC if layout.is_none() && e.pos == 0 && e.data.len() == 4 => continue,
             ENTRY => (),
             _ => return Err(UnsupportedLayout),
         }
         if out.len() == MAX_TRACKS {
             return Err(NotProven::Limit);
         }
-        let (uid, entry) = track(e.data)?;
+        let (uid, entry) = track(e.data, layout.as_deref_mut())?;
         if !numbers.insert(entry.number) || out.insert(uid, entry).is_some() {
             return Err(UnsupportedLayout);
         }

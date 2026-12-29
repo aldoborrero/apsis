@@ -29,12 +29,27 @@ fn index<K: Ord>(keys: impl Iterator<Item = Option<K>>) -> BTreeMap<K, Option<us
 pub(crate) struct Bindings<'a> {
     pub(crate) tracks: BTreeMap<TrackUid, Option<usize>>,
     pub(crate) streams: BTreeMap<TrackUid, &'a Stream>,
+    pub(crate) unattributed: Vec<&'a Stream>,
+    pub(crate) has_anonymous_tracks: bool,
 }
 
 impl<'a> Bindings<'a> {
     // Don't infer a mapping here. Check that the supplied keys/selectors are
     // usable before indexing even if the caller supplied an incomplete blocker list.
     pub(crate) fn new(inv: &'a Inventory, blockers: &mut Vec<Blocker>) -> Self {
+        Self::inspect(inv, |code, uid, field| {
+            blockers.push(Blocker {
+                code,
+                uid,
+                field: field.into(),
+            });
+        })
+    }
+
+    pub(crate) fn inspect(
+        inv: &'a Inventory,
+        mut block: impl FnMut(BlockerCode, Option<TrackUid>, &'static str),
+    ) -> Self {
         let tracks = index(inv.tracks.iter().map(|t| t.uid));
         let local_ids = index(inv.tracks.iter().map(|t| t.mkvmerge_id));
         let indices = index(inv.streams.iter().map(|s| s.global_index));
@@ -51,13 +66,7 @@ impl<'a> Bindings<'a> {
                 _ => {}
             }
         }
-        let mut block = |code, uid, field: &str| {
-            blockers.push(Blocker {
-                code,
-                uid,
-                field: field.into(),
-            });
-        };
+        let mut unattributed = Vec::new();
         let mut streams = BTreeMap::new();
         let mut used = BTreeSet::new();
         for track in &inv.tracks {
@@ -89,10 +98,18 @@ impl<'a> Bindings<'a> {
             if stream.global_index.is_none_or(|k| indices[&k].is_none()) {
                 block(BlockerCode::InvalidIdentity, None, "streams.global_index");
             }
+            if !used.contains(&i) {
+                unattributed.push(stream);
+            }
             if !used.contains(&i) && stream.kind != TrackKind::Attachment && !is_cover(stream) {
                 block(BlockerCode::UnprovenMapping, None, "streams");
             }
         }
-        Self { tracks, streams }
+        Self {
+            tracks,
+            streams,
+            unattributed,
+            has_anonymous_tracks: inv.tracks.iter().any(|t| t.uid.is_none()),
+        }
     }
 }
