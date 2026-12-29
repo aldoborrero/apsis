@@ -1,6 +1,6 @@
 # Tasks: Shadow Library Evaluation
 
-Phase 1 is code preparation only. Checkmarks do not indicate executed tests or operational approval. Follow [independent approvals](quickstart.md); no operational execution is part of this backlog. Paths are proposed, relative to the repository root.
+Phases 1 and 2 are code preparation only. Checkmarks do not indicate executed tests or operational approval. Follow [independent approvals](quickstart.md); no operational execution is part of this backlog. Paths are proposed, relative to the repository root.
 
 ## Phase 1 — Setup
 
@@ -9,8 +9,8 @@ Phase 1 is code preparation only. Checkmarks do not indicate executed tests or o
 
 ## Phase 2 — Foundation (after T002)
 
-- [ ] T003 Define disposable two-account JetStream fixtures and independent sentinels in `crates/shadow/tests/boundary.rs` using [isolation](contracts/isolation.md); no shared client bootstrap.
-- [ ] T004 Define ledger CAS, ownership, reservation and generation invariants in `crates/shadow/src/coordinator.rs` against [data model](data-model.md).
+- [X] T003 Define disposable two-account JetStream fixtures and independent sentinels in `crates/shadow/tests/boundary.rs` using [isolation](contracts/isolation.md); no shared client bootstrap.
+- [X] T004 Define ledger CAS, ownership, reservation and generation invariants in `crates/shadow/src/coordinator.rs` against [data model](data-model.md).
 
 ## Phase 3 — US1 (P1, minimum safety slice)
 

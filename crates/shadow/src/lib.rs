@@ -2,6 +2,10 @@
 
 use serde::Deserialize;
 
+// Transition model only; not linked into the disabled executable.
+#[cfg(test)]
+mod coordinator;
+
 /// The independently expected binding for one scheduled delivery.
 pub struct Expected<'a> {
     pub run: &'a str,
