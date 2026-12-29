@@ -1,6 +1,6 @@
 # Tasks: Shadow Library Evaluation
 
-Phases 1 and 2 are code preparation only. Checkmarks do not indicate executed tests or operational approval. Follow [independent approvals](quickstart.md); no operational execution is part of this backlog. Paths are proposed, relative to the repository root.
+Phases 1–3 are code preparation only. Checkmarks do not indicate executed tests or operational approval. Follow [independent approvals](quickstart.md); no operational execution is part of this backlog. Paths are proposed, relative to the repository root.
 
 ## Phase 1 — Setup
 
@@ -14,9 +14,11 @@ Phases 1 and 2 are code preparation only. Checkmarks do not indicate executed te
 
 ## Phase 3 — US1 (P1, minimum safety slice)
 
-- [ ] T005 [US1] Write failing S1 restart, redelivery, role denial, malformed input, unsafe host and missing approval tests in `crates/shadow/tests/boundary.rs`.
+- [X] T005 [US1] Write failing S1 restart, redelivery, role denial, malformed input, unsafe host and missing approval tests in `crates/shadow/tests/boundary.rs`.
 - [ ] T006 [US1] Implement fail-closed startup, rechecks, child confinement and rollback lockout in `crates/shadow/src/main.rs`.
 - [ ] T007 [US1] Bind scoped publish, pull, lease and checkpoint permissions in `crates/shadow/src/broker.rs`; verify S1 with zero foreign effects before enabling inspection.
+
+T005 covers source preparation only; no red or green result has been observed. T006 is partial: the disabled entry point uses the library gate in `crates/shadow/src/safety.rs`; trusted evidence collection, actual child confinement and durable supervisor lockout are not implemented. T007 prepares closed operations, not a connected client or effective ACL proof. See the [S1 proposal](quickstart.md) before any separate decision.
 
 ## Phase 4 — US2 (P1, after S1 review)
 

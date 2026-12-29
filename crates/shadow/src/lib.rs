@@ -2,6 +2,9 @@
 
 use serde::Deserialize;
 
+pub mod broker;
+pub mod safety;
+
 // Transition model only; not linked into the disabled executable.
 #[cfg(test)]
 mod coordinator;
