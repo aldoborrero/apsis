@@ -358,7 +358,27 @@ impl Evidence<'_> {
     }
 }
 
+impl Session<'_> {
+    fn current(&self, e: &Evidence<'_>) -> bool {
+        e.serial > self.serial
+            && e.writes.as_ref() == Some(&self.writes)
+            && e.grant.as_ref() == Some(&self.grant)
+            && e.broker == self.broker
+            && e.mount_ids == self.mounts
+            && e.start == self.start
+            && e.epoch == self.epoch
+            && e.now_s >= self.last_s
+    }
+}
+
 impl<'a> Gate<'a> {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn current(&self, e: &Evidence<'_>) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|session| session.current(e))
+    }
+
     #[must_use]
     pub fn start(input: Option<&Evidence<'a>>) -> Option<Self> {
         let e = input?;
@@ -387,15 +407,7 @@ impl<'a> Gate<'a> {
         let mut session = self.active.take()?;
         let e = input?;
         let manifest = e.verify()?;
-        if e.serial <= session.serial
-            || e.writes.as_ref()? != &session.writes
-            || e.grant.as_ref()? != &session.grant
-            || e.broker != session.broker
-            || e.mount_ids != session.mounts
-            || e.start != session.start
-            || e.epoch != session.epoch
-            || e.now_s < session.last_s
-        {
+        if !session.current(e) {
             return None;
         }
         let digest = format!("{:x}", Sha256::digest(e.manifest));

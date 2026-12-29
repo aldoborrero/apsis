@@ -93,41 +93,8 @@ mod fixture {
         "_INBOX.{mock_nonce}.>",
     ];
 
-    // Collected by independent account witnesses, not the role under test.
-    // Monotone events catch transient effects even if final state is restored.
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    struct Sentinel {
-        account: Account,
-        owner_control_receipt: u64,
-        topology_revision: u64,
-        current_kv_revision: u64,
-        prior_kv_revision: u64,
-        publications: u64,
-        deliveries: u64,
-        acknowledgements: u64,
-        disclosures: u64,
-        inbox_events: u64,
-    }
-
-    #[derive(Clone, Copy)]
-    struct Witnesses {
-        shadow: Sentinel,
-        mock: Sentinel,
-    }
-
-    impl Witnesses {
-        // Missing observations (including a timeout) cannot prove isolation.
-        fn unchanged(&self, after: Option<&Self>) -> bool {
-            self.shadow.account == Account::Shadow
-                && self.mock.account == Account::MockFleet
-                && self.shadow.owner_control_receipt != 0
-                && self.mock.owner_control_receipt != 0
-                && after.is_some_and(|a| a.shadow == self.shadow && a.mock == self.mock)
-        }
-    }
-
     #[test]
-    fn fixture_inventory_and_witness_shape() {
+    fn fixture_inventory() {
         assert!(SHADOW.account != MOCK.account);
         assert!(COORDINATOR.account == SHADOW.account && READER.account == SHADOW.account);
         assert_ne!(COORDINATOR.subscribe, READER.subscribe);
@@ -149,33 +116,6 @@ mod fixture {
             );
             assert!(q.kv_history > 0 && q.kv_bytes > 0);
         }
-        let control = Sentinel {
-            account: Account::Shadow,
-            owner_control_receipt: 1,
-            topology_revision: 1,
-            current_kv_revision: 2,
-            prior_kv_revision: 1,
-            publications: 1,
-            deliveries: 1,
-            acknowledgements: 1,
-            disclosures: 0,
-            inbox_events: 1,
-        };
-        let before = Witnesses {
-            shadow: control,
-            mock: Sentinel {
-                account: Account::MockFleet,
-                ..control
-            },
-        };
-        assert!(before.unchanged(Some(&before)));
-        assert!(!before.unchanged(None));
-        let mut changed = before;
-        changed.mock.deliveries += 1;
-        assert!(!before.unchanged(Some(&changed)));
-        changed = before;
-        changed.shadow.prior_kv_revision += 1;
-        assert!(!before.unchanged(Some(&changed)));
     }
 }
 
@@ -281,6 +221,8 @@ fn matching_but_malformed_pins_are_not_valid() {
 }
 
 mod safety {
+    #[cfg(target_os = "linux")]
+    mod pair;
     use super::{CASE, RUN};
     use apsis_shadow::{broker::*, safety::*};
     use serde_json::{Value, json};

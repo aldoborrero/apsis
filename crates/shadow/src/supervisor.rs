@@ -52,6 +52,22 @@ pub struct Permit<'a> {
     pub children: Pin,
 }
 
+impl Permit<'_> {
+    pub(crate) fn matches(&self, e: &Evidence<'_>) -> Option<()> {
+        (lower_hex(self.reference, 32)
+            && self.client_id != 0
+            && !self.revoked
+            && (self.starts_s..self.expires_s).contains(&e.now_s)
+            && self.service.inode != self.children.inode
+            && self.reference != e.grant.as_ref()?.reference
+            && self.reference != e.writes.as_ref()?.reference
+            && self.manifest == e.grant.as_ref()?.manifest_sha256
+            && self.role == e.broker.role
+            && self.epoch == e.epoch)
+            .then_some(())
+    }
+}
+
 pub struct Domain {
     pub state_dir: File,
     /// Independently pinned parent of two distinct, non-overmounted siblings.
@@ -209,16 +225,7 @@ impl<'a> Guard<'a> {
         e: &Evidence<'_>,
         ready: impl Fn() -> bool,
     ) -> Option<Self> {
-        if !lower_hex(p.reference, 32)
-            || p.service.inode == p.children.inode
-            || p.reference == e.grant.as_ref()?.reference
-            || p.reference == e.writes.as_ref()?.reference
-            || p.manifest != e.grant.as_ref()?.manifest_sha256
-            || p.role != e.broker.role
-            || p.epoch != e.epoch
-        {
-            return None;
-        }
+        p.matches(e)?;
         Self::admit(p, e.now_s, ready, || {
             let owner = Owner::acquire(&domain.state_dir, &p)?;
             Some(Local { domain, owner })
