@@ -4,6 +4,8 @@ use serde::Deserialize;
 
 pub mod broker;
 #[cfg(target_os = "linux")]
+pub mod ipc;
+#[cfg(target_os = "linux")]
 pub mod pair;
 pub mod safety;
 #[cfg(target_os = "linux")]

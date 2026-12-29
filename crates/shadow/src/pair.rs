@@ -1,6 +1,5 @@
-//! One synthetic positive path. Endpoints belong to separate supervisors; a
-//! future remote endpoint must authenticate its peer and fence cancellation.
-//! No connection, IPC, retries, takeover, or operational admission here.
+//! One synthetic positive path. Endpoints belong to separate supervisors.
+//! No connection, retries, takeover, or operational admission here.
 
 use crate::{
     Expected,
@@ -196,19 +195,29 @@ fn advances(old: &Evidence<'_>, new: &Evidence<'_>) -> bool {
 /// Trusted one-shot endpoint. No arbitrary request interface: each exchange
 /// consumes the endpoint, including when its future is cancelled.
 pub trait Endpoint: Sized {
-    fn ready(&self, permit: Permit<'_>, evidence: &Evidence<'_>, initial: bool) -> bool;
+    fn ready(
+        &mut self,
+        permit: Permit<'_>,
+        evidence: &Evidence<'_>,
+        initial: bool,
+    ) -> impl Future<Output = bool>;
     fn request(
         self,
         permit: Permit<'_>,
         evidence: &Evidence<'_>,
         op: Operation<'_>,
     ) -> impl Future<Output = Option<(Self, Receipt)>>;
-    fn close(self, permit: Permit<'_>, now_s: u64) -> bool;
+    fn close(self, permit: Permit<'_>, evidence: &Evidence<'_>) -> impl Future<Output = bool>;
 }
 
 impl Endpoint for Session<'_> {
-    fn ready(&self, permit: Permit<'_>, evidence: &Evidence<'_>, initial: bool) -> bool {
-        Session::ready(self, &permit, evidence, initial)
+    fn ready(
+        &mut self,
+        permit: Permit<'_>,
+        evidence: &Evidence<'_>,
+        initial: bool,
+    ) -> impl Future<Output = bool> {
+        std::future::ready(Session::ready(self, &permit, evidence, initial))
     }
     async fn request(
         self,
@@ -218,8 +227,8 @@ impl Endpoint for Session<'_> {
     ) -> Option<(Self, Receipt)> {
         self.exchange(&permit, evidence, op).await
     }
-    fn close(self, permit: Permit<'_>, now_s: u64) -> bool {
-        self.stop(Some(&permit), now_s)
+    fn close(self, permit: Permit<'_>, evidence: &Evidence<'_>) -> impl Future<Output = bool> {
+        std::future::ready(self.stop(Some(&permit), evidence.now_s))
     }
 }
 
@@ -232,7 +241,7 @@ impl<'a, F: FnMut() -> Option<Frame<'a>>> Watch<'a, F> {
     async fn step<E: Endpoint>(
         &mut self,
         endpoint: E,
-        idle: &impl Endpoint,
+        idle: &mut impl Endpoint,
         op: Operation<'_>,
     ) -> Option<(E, Receipt)> {
         let f = &self.frame;
@@ -242,7 +251,7 @@ impl<'a, F: FnMut() -> Option<Frame<'a>>> Watch<'a, F> {
             Operation::Pull | Operation::Lease { .. } => (f.approval.reader, &f.reader),
             _ => (f.approval.coordinator, &f.coordinator),
         };
-        let (endpoint, receipt) = endpoint.request(permit, evidence, op).await?;
+        let (mut endpoint, receipt) = endpoint.request(permit, evidence, op).await?;
         let next = (self.next)()?;
         f.approval.verify(&next)?;
         if !advances(&f.coordinator, &next.coordinator) || !advances(&f.reader, &next.reader) {
@@ -282,12 +291,14 @@ impl<'a, F: FnMut() -> Option<Frame<'a>>> Watch<'a, F> {
         let a = next.approval;
         let both_ready = match permit.role {
             Role::Coordinator => {
-                endpoint.ready(a.coordinator, &next.coordinator, false)
-                    && idle.ready(a.reader, &next.reader, false)
+                endpoint
+                    .ready(a.coordinator, &next.coordinator, false)
+                    .await
+                    && idle.ready(a.reader, &next.reader, false).await
             }
             Role::Reader => {
-                idle.ready(a.coordinator, &next.coordinator, false)
-                    && endpoint.ready(a.reader, &next.reader, false)
+                idle.ready(a.coordinator, &next.coordinator, false).await
+                    && endpoint.ready(a.reader, &next.reader, false).await
             }
         };
         both_ready.then_some(())?;
@@ -300,8 +311,8 @@ impl<'a, F: FnMut() -> Option<Frame<'a>>> Watch<'a, F> {
 /// each exchange is the admission check for the next. No reusable pair escapes.
 pub async fn controls<'a>(
     approval: Approval<'a>,
-    coordinator: impl Endpoint,
-    reader: impl Endpoint,
+    mut coordinator: impl Endpoint,
+    mut reader: impl Endpoint,
     body: &[u8],
     mut next: impl FnMut() -> Option<Frame<'a>>,
 ) -> Option<Controls<'a>> {
@@ -309,8 +320,10 @@ pub async fn controls<'a>(
     let run = approval.verify(&frame)?;
     let case = approval.scope.case;
     let digest = format!("{:x}", Sha256::digest(frame.coordinator.manifest));
-    if !coordinator.ready(approval.coordinator, &frame.coordinator, true)
-        || !reader.ready(approval.reader, &frame.reader, true)
+    if !coordinator
+        .ready(approval.coordinator, &frame.coordinator, true)
+        .await
+        || !reader.ready(approval.reader, &frame.reader, true).await
     {
         return None;
     }
@@ -332,13 +345,13 @@ pub async fn controls<'a>(
     let mut watch = Watch { frame, next };
     let revision = watch.frame.snapshot.shadow.current_kv;
     let (c, _) = watch
-        .step(coordinator, &reader, Operation::Get { case })
+        .step(coordinator, &mut reader, Operation::Get { case })
         .await?;
     let (c, _) = watch
-        .step(c, &reader, Operation::Checkpoint { case, revision })
+        .step(c, &mut reader, Operation::Checkpoint { case, revision })
         .await?;
-    let (c, Receipt::Published(seq)) = watch
-        .step(c, &reader, Operation::Publish { case, body })
+    let (mut c, Receipt::Published(seq)) = watch
+        .step(c, &mut reader, Operation::Publish { case, body })
         .await?
     else {
         return None;
@@ -349,7 +362,7 @@ pub async fn controls<'a>(
             body: received,
             reply,
         },
-    ) = watch.step(reader, &c, Operation::Pull).await?
+    ) = watch.step(reader, &mut c, Operation::Pull).await?
     else {
         return None;
     };
@@ -372,9 +385,10 @@ pub async fn controls<'a>(
         Some(d),
         ack,
     )?;
-    let (r, _) = watch.step(r, &c, ack).await?;
-    let now = watch.frame.reader.now_s;
-    let coordinator_empty = c.close(approval.coordinator, now);
-    let reader_empty = r.close(approval.reader, now);
+    let (r, _) = watch.step(r, &mut c, ack).await?;
+    let coordinator_empty = c
+        .close(approval.coordinator, &watch.frame.coordinator)
+        .await;
+    let reader_empty = r.close(approval.reader, &watch.frame.reader).await;
     (coordinator_empty && reader_empty).then_some(Controls(watch.frame.snapshot, baseline))
 }

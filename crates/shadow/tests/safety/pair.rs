@@ -23,8 +23,13 @@ struct Fake<'a> {
 }
 
 impl Endpoint for Fake<'_> {
-    fn ready(&self, permit: Permit<'_>, _: &Evidence<'_>, _: bool) -> bool {
-        self.role == permit.role
+    fn ready(
+        &mut self,
+        permit: Permit<'_>,
+        _: &Evidence<'_>,
+        _: bool,
+    ) -> impl Future<Output = bool> {
+        std::future::ready(self.role == permit.role)
     }
     async fn request(
         self,
@@ -75,8 +80,8 @@ impl Endpoint for Fake<'_> {
         };
         Some((self, result))
     }
-    fn close(self, _: Permit<'_>, _: u64) -> bool {
-        self.ambiguous != 6
+    fn close(self, _: Permit<'_>, _: &Evidence<'_>) -> impl Future<Output = bool> {
+        std::future::ready(self.ambiguous != 6)
     }
 }
 

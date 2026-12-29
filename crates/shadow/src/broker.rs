@@ -91,7 +91,7 @@ pub struct Delivery {
     pub allowed: Lease,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Operation<'a> {
     Publish {
         case: &'a str,
