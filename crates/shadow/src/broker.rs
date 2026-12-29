@@ -3,9 +3,9 @@
 
 use crate::{Expected, lower_hex, matches_inspection};
 
-const INSPECT: &str = "shadow.v1.inspect";
+pub(crate) const INSPECT: &str = "shadow.v1.inspect";
 const PULL: &str = "$JS.API.CONSUMER.MSG.NEXT.SH_OBS_V1.SH_READ_V1";
-const ACK: &str = "$JS.ACK.SH_OBS_V1.SH_READ_V1";
+pub(crate) const ACK: &str = "$JS.ACK.SH_OBS_V1.SH_READ_V1";
 const KV: &str = "$KV.SH_RUN_V1";
 const GET: &str = "$JS.API.DIRECT.GET.KV_SH_RUN_V1.$KV.SH_RUN_V1";
 

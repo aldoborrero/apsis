@@ -313,6 +313,13 @@ struct Session<'a> {
 }
 
 impl Evidence<'_> {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn limits(&self) -> Option<(String, u64, u64, u64)> {
+        let manifest = self.verify()?;
+        let b = manifest.budget;
+        Some((manifest.run, b.run_ms, b.stage_ms, b.grace_ms))
+    }
+
     fn verify(&self) -> Option<Manifest> {
         let manifest = checked_manifest(self.grant.as_ref(), self.manifest, self.now_s)?;
         let writes = self.writes.as_ref()?;
