@@ -17,4 +17,4 @@ sha2 = "0.10"
 [target.'cfg(target_os = "linux")'.dependencies]
 async-nats = "0.42"
 nix = { version = "0.31", features = ["fs", "process", "user"] }
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }

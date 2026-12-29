@@ -287,26 +287,30 @@ impl<'a> Session<'a> {
     }
 }
 
+pub(crate) fn delivery_numbers(reply: &str) -> Option<[u64; 4]> {
+    let suffix = reply
+        .strip_prefix(crate::broker::ACK)?
+        .strip_prefix(".1.")?;
+    let mut parts = suffix.split('.');
+    let mut numbers = [0_u64; 4];
+    for (i, n) in numbers.iter_mut().enumerate() {
+        let part = parts.next()?;
+        *n = part.parse().ok()?;
+        if (i < 3 && *n == 0) || n.to_string() != part {
+            return None;
+        }
+    }
+    parts.next().is_none().then_some(numbers)
+}
+
 fn decode(kind: &Kind, expected: &Expected<'_>, msg: Message) -> Option<Receipt> {
     if msg.status.is_some() || msg.description.is_some() || msg.payload.len() > 1024 {
         return None;
     }
     if matches!(kind, Kind::PullOneNoWait) {
         let reply = msg.reply?.to_string();
-        let suffix = reply
-            .strip_prefix(crate::broker::ACK)?
-            .strip_prefix(".1.")?;
-        let mut parts = suffix.split('.');
-        for i in 0..4 {
-            let part = parts.next()?;
-            let n = part.parse::<u64>().ok()?;
-            if (i < 3 && n == 0) || n.to_string() != part {
-                return None;
-            }
-        }
-        if parts.next().is_some()
-            || !matches_inspection(&msg.payload, msg.headers.is_some(), Some(expected))
-        {
+        delivery_numbers(&reply)?;
+        if !matches_inspection(&msg.payload, msg.headers.is_some(), Some(expected)) {
             return None;
         }
         return Some(Receipt::Delivery {
