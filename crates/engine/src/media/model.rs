@@ -213,7 +213,8 @@ pub struct LanguageReport {
 pub struct Manifest<'a> {
     pub inventory: &'a Inventory,
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ProofGap {
     PacketPayloads,
     TimingAndCues,

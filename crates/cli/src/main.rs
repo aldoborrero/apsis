@@ -18,6 +18,7 @@ enum Error {
     Usage,
     Input,
     Profile,
+    Policy(&'static str),
     ProbeUnavailable,
     ProbeFailed,
     ProbeInvalid,
@@ -37,13 +38,14 @@ impl Error {
             Self::Usage => (
                 2,
                 "usage",
-                "Expected inspect [--inventory-v1] [--] FILE or plan --config TOML --profile NAME [--] FILE.",
+                "Expected inspect [--inventory-v1] [--] FILE, plan --config TOML --profile NAME [--] FILE or policy --config TOML --library ID [--] [FILE].",
             ),
             Self::Input => (
                 3,
                 "input",
                 "Expected a readable local regular media file with a UTF-8 path.",
             ),
+            Self::Policy(code) => (4, code, "Cannot resolve the selected media policy."),
             Self::Profile => (
                 4,
                 "profile",
@@ -107,11 +109,19 @@ fn inspect(input: &str, p: &Probe) -> Value {
 }
 
 async fn run(command: Option<&str>, args: impl Iterator<Item = OsString>) -> Result<Value, Error> {
+    #[cfg(target_os = "linux")]
+    if command == Some("policy") {
+        let (policy, path) = input::policy(args)?;
+        return match path {
+            Some(path) => media::inspect(&path, Some(&policy)).await,
+            None => Ok(json!({"mode":"policy_v1","policy":policy})),
+        };
+    }
     let (path, selected) = input::arguments(command, args)?;
     // Validate even rules that will not match, before starting ffprobe.
     let selected = match selected {
         #[cfg(target_os = "linux")]
-        input::Mode::Inventory => return media::inspect(&path).await,
+        input::Mode::Inventory => return media::inspect(&path, None).await,
         #[cfg(not(target_os = "linux"))]
         input::Mode::Inventory => {
             return Err(Error::MediaTool(
@@ -163,7 +173,7 @@ async fn main() -> ExitCode {
     let command = subcommand
         .as_deref()
         .and_then(std::ffi::OsStr::to_str)
-        .filter(|s| matches!(*s, "inspect" | "plan"));
+        .filter(|s| matches!(*s, "inspect" | "plan" | "policy"));
     let (code, response) = match run(command, args).await {
         Ok(result) => (
             0,

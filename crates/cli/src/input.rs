@@ -102,6 +102,56 @@ pub(super) fn media(path: &Path) -> Result<(String, i64), Error> {
     ))
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn policy(
+    mut args: impl Iterator<Item = OsString>,
+) -> Result<(apsis_engine::media::policy::Policy, Option<PathBuf>), Error> {
+    use apsis_engine::media::policy::{MAX_BYTES, select};
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut config = None;
+    let mut library = None;
+    let path = loop {
+        let Some(token) = args.next() else { break None };
+        match token.to_str() {
+            Some("--config") if config.is_none() => {
+                config = Some(PathBuf::from(args.next().ok_or(Error::Usage)?));
+            }
+            Some("--library") if library.is_none() => {
+                library = Some(
+                    args.next()
+                        .ok_or(Error::Usage)?
+                        .into_string()
+                        .map_err(|_| Error::Usage)?,
+                );
+            }
+            Some("--") => break Some(PathBuf::from(args.next().ok_or(Error::Usage)?)),
+            _ if token.as_encoded_bytes().starts_with(b"-") => return Err(Error::Usage),
+            _ => break Some(PathBuf::from(token)),
+        }
+    };
+    if args.next().is_some() {
+        return Err(Error::Usage);
+    }
+    let config = config.ok_or(Error::Usage)?;
+    let library = library.ok_or(Error::Usage)?;
+    if !local(&config) || !config.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(Error::Policy("policy_input"));
+    }
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(config)
+        .map_err(|_| Error::Policy("policy_input"))?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(Error::Policy("policy_input"));
+    }
+    let mut text = String::new();
+    file.take(MAX_BYTES as u64 + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| Error::Policy("policy_input"))?;
+    Ok((select(&text, &library).map_err(Error::Policy)?, path))
+}
+
 pub(super) fn profile(path: &Path, name: &str) -> Result<Profile, Error> {
     const MAX: u64 = 1 << 20;
     if !local(path) {

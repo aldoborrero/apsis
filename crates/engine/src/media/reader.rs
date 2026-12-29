@@ -56,7 +56,7 @@ const TRACK_NUMBER: u32 = 0xd7;
 
 /// `None` means no such child in this `TrackEntry`. No defaults, precedence,
 /// normalization, role inference or tool projections have been applied.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct PhysicalTrack {
     pub enabled: Option<bool>,
     pub default: Option<bool>,

@@ -15,7 +15,10 @@ r.crane.buildPackage (
   //
     r.packageSource
       [ ../../../crates/engine ../../../crates/cli ]
-      [ ../../../crates/cli/tests/contract.py ]
+      [
+        ../../../crates/cli/tests/contract.py
+        ../../../specs/010-media-policy/reference.toml
+      ]
   // {
     cargoArtifacts = r.releaseDeps build;
     # Keep the existing black-box Cargo contract suite in the package itself.

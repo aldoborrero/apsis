@@ -6,6 +6,8 @@ use std::path::Path;
 use apsis_engine::media::{
     inventory, languages,
     model::{Capture, InventoryError, SourceIdentity},
+    policy::Policy,
+    reader::{NotProven, read_observation},
 };
 use serde_json::{Value, json};
 use tokio::process::Command;
@@ -123,7 +125,37 @@ async fn capture(
     String::from_utf8(bytes).map_err(|_| Error::MediaMetadata)
 }
 
-pub(super) async fn inspect(path: &Path) -> Result<Value, Error> {
+async fn physical(
+    file: &File,
+    source: &SourceIdentity,
+    cancelled: impl Future<Output = ()>,
+) -> Result<apsis_engine::media::reader::TrackObservation, Error> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let file = file.try_clone().map_err(|_| Error::Input)?;
+    let source = source.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let mut read = tokio::task::spawn_blocking(move || {
+        read_observation(&file, &source, || flag.load(Ordering::Relaxed))
+    });
+    tokio::select! {
+        biased;
+        () = cancelled => {
+            stop.store(true, Ordering::Relaxed);
+            let _ = read.await;
+            Err(Error::MediaTool("media_cancelled", "Inspection cancelled."))
+        }
+        result = &mut read => result.map_err(|_| Error::Internal)?.map_err(|e| match e {
+            NotProven::SourceMismatch => Error::SourceChanged,
+            _ => Error::MediaTool("physical_inspection", "Cannot prove physical track evidence."),
+        })
+    }
+}
+
+pub(super) async fn inspect(path: &Path, policy: Option<&Policy>) -> Result<Value, Error> {
     if !input::local(path) {
         return Err(Error::Input);
     }
@@ -203,6 +235,22 @@ pub(super) async fn inspect(path: &Path) -> Result<Value, Error> {
         ),
         _ => Error::MediaMetadata,
     })?;
+    if let Some(policy) = policy {
+        let observation = if inventory.blockers.is_empty() {
+            Some(physical(&file, &source, &mut cancelled).await?)
+        } else {
+            None
+        };
+        check()?;
+        let report = policy
+            .explain(&inventory, observation.as_ref())
+            .map_err(|_| Error::Override)?;
+        let mut result = serde_json::to_value(report).map_err(|_| Error::Internal)?;
+        result["mode"] = json!("policy_v1");
+        result["input"] = json!(name);
+        check()?;
+        return Ok(result);
+    }
     let labels = languages::analyze_languages(&inventory);
     let result =
         json!({"input":name, "mode":"inventory_v1", "inventory":inventory, "languages":labels});
