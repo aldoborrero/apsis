@@ -22,6 +22,10 @@ use super::model::{Blocker, BlockerCode};
 /// candidate stream. Even a blocked inventory can describe its MKV rows.
 #[must_use]
 pub fn analyze_languages(inventory: &Inventory) -> LanguageReport {
+    bound_languages(inventory).0
+}
+
+pub(super) fn bound_languages(inventory: &Inventory) -> (LanguageReport, Bindings<'_>) {
     let mut blockers = inventory.blockers.clone();
     let view = Bindings::new(inventory, &mut blockers);
     let mut report = LanguageReport {
@@ -38,7 +42,7 @@ pub fn analyze_languages(inventory: &Inventory) -> LanguageReport {
                 .insert(*uid, analyze_track(t, view.streams.get(uid).copied()));
         }
     }
-    report
+    (report, view)
 }
 
 #[derive(Default)]

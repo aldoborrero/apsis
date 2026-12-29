@@ -1,0 +1,20 @@
+version = 1
+[libraries]
+movies = "cinema"
+tv = "series"
+documentaries = "factual"
+kids = "family"
+anime = "anime"
+
+[profiles.cinema]
+priority = ["es", "ja", "en"]
+[profiles.series]
+extends = "cinema"
+[profiles.factual]
+extends = "cinema"
+[profiles.family]
+extends = "cinema"
+priority = ["es", "en"]
+[profiles.anime]
+extends = "cinema"
+priority = ["ja", "es", "en"]

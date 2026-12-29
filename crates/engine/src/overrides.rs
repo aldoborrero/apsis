@@ -170,12 +170,23 @@ pub fn resolve_effective_profile(
     rules: &[ProfileRule],
     ctx: &Context<'_>,
 ) -> Result<Profile, EngineError> {
+    resolve_with_trace(base, rules, ctx, |_| {})
+}
+
+/// Record the matching indices in the same evaluation that applies overrides.
+pub(crate) fn resolve_with_trace(
+    base: &Profile,
+    rules: &[ProfileRule],
+    ctx: &Context<'_>,
+    mut matched: impl FnMut(usize),
+) -> Result<Profile, EngineError> {
     if rules.is_empty() {
         return Ok(base.clone());
     }
     let mut json = serde_json::to_value(base)?;
     for (ri, rule) in rules.iter().enumerate() {
         if rule_matches(rule, ctx, ri)? {
+            matched(ri);
             for (path, sv) in &rule.set {
                 let value = resolve_set_value(sv, path, ctx, ri)?;
                 apply_dotted(&mut json, path, value, ri)?;

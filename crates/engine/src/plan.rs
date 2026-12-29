@@ -318,6 +318,14 @@ pub(crate) fn parse_resolution_height(s: &str) -> Option<u32> {
     }
 }
 
+pub(crate) fn requires_codec_change(codec: &str, profile: &Profile) -> bool {
+    !profile
+        .video
+        .skip_codecs
+        .iter()
+        .any(|accepted| accepted == codec)
+}
+
 /// Compute the full [`FilePlan`] for a file (port of `plan_from_probe`), ordinary behavior.
 #[must_use]
 pub fn plan(input_path: &str, probe: &Probe, profile: &Profile) -> FilePlan {
@@ -388,7 +396,7 @@ pub fn plan_with(
     let mut reasons: Vec<PlanReason> = Vec::new();
 
     let mut video_action = VideoAction::Copy;
-    if !profile.video.skip_codecs.contains(&video.codec) {
+    if requires_codec_change(&video.codec, profile) {
         video_action = VideoAction::Encode;
         reasons.push(PlanReason {
             code: ReasonCode::VideoCodecMismatch,

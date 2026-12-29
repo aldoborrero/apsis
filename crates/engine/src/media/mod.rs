@@ -8,4 +8,6 @@ pub mod model;
 #[cfg(unix)]
 pub mod reader;
 
+#[cfg(unix)]
+pub mod policy;
 pub mod preservation;
