@@ -116,6 +116,7 @@ name = "apsis-engine"
 version = "0.0.0"
 dependencies = [
  "cel",
+ "libc",
  "serde",
  "serde_json",
  "sha2",

@@ -294,11 +294,25 @@ fn track(
     ))
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    // Only the lab's own thread can register an anonymous identity, for the
+    // lifetime of its descriptor. Production always requires exactly one link.
+    pub(super) static ANONYMOUS: std::cell::RefCell<BTreeSet<(u64,u64)>> = std::cell::RefCell::default();
+}
+
 pub(super) fn stable(file: &File, source: &SourceIdentity) -> Result<()> {
     let m = file.metadata().map_err(|_| NotProven::SourceMismatch)?;
     let ns = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);
+    let links = 1;
+    #[cfg(all(test, target_os = "linux"))]
+    let links = if ANONYMOUS.with_borrow(|ids| ids.contains(&(m.dev(), m.ino()))) {
+        0
+    } else {
+        links
+    };
     if !m.is_file()
-        || m.nlink() != 1
+        || m.nlink() != links
         || m.dev() != source.device
         || m.ino() != source.inode
         || m.len() != source.size

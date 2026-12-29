@@ -21,5 +21,8 @@ thiserror = "2"
 cel = { version = "0.14", features = ["json"] }
 # garde (profile validation) is added in the Foundational phase with config.rs.
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true

@@ -1,4 +1,7 @@
 //! Local, read-only trial evidence. No deserialized verdict, collector or edit plan.
+#[cfg(all(test, target_os = "linux"))]
+mod normalization;
+
 use super::compare;
 use crate::media::{
     model::{Comparison, DiffState, Inventory, Part, SourceIdentity, Subject, TrackUid},
@@ -463,6 +466,19 @@ pub fn assess<'a>(
     changes: &[Expected<'_>],
     cancel: impl Fn() -> bool,
 ) -> Assessment<'a> {
+    assess_with(a, b, changes.len(), cancel, |report, cancel| {
+        structure(report, a, b, changes, cancel)
+    })
+}
+
+// Keep the evidence gates common even for a test-only, exact-layout witness.
+fn assess_with<'a>(
+    a: Input<'a>,
+    b: Input<'a>,
+    count: usize,
+    cancel: impl Fn() -> bool,
+    verify: impl FnOnce(&mut Assessment<'a>, &dyn Fn() -> bool) -> Check<()>,
+) -> Assessment<'a> {
     let metadata = compare(a.inventory, b.inventory);
     let mut r = Assessment {
         metadata,
@@ -475,7 +491,7 @@ pub fn assess<'a>(
     if r.metadata.state == DiffState::Indeterminate {
         r.vetoes.insert(Veto::Metadata);
     }
-    if r.metadata.truncated || changes.len() > super::DIFFERENCES {
+    if r.metadata.truncated || count > super::DIFFERENCES {
         r.vetoes.insert(Veto::Limit);
         return r;
     }
@@ -492,7 +508,7 @@ pub fn assess<'a>(
     if let Err(v) = packets(&mut r, a, b, &cancel) {
         r.vetoes.insert(v);
     }
-    if let Err(v) = structure(&mut r, a, b, changes, &cancel) {
+    if let Err(v) = verify(&mut r, &cancel) {
         r.vetoes.insert(v);
     }
     if let Err(v) = pinned(a, b).and_then(|()| interrupted(&cancel)) {
