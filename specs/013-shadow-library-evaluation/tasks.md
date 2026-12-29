@@ -1,11 +1,11 @@
 # Tasks: Shadow Library Evaluation
 
-Future backlog only. All tasks remain unchecked. Follow [independent approvals](quickstart.md); no operational execution is part of this backlog. Paths are proposed, relative to the repository root.
+Phase 1 is code preparation only. Checkmarks do not indicate executed tests or operational approval. Follow [independent approvals](quickstart.md); no operational execution is part of this backlog. Paths are proposed, relative to the repository root.
 
 ## Phase 1 — Setup
 
-- [ ] T001 Review [plan](plan.md), ADR-0001, dependency licenses and packaging against `Cargo.toml` and `crates/shadow/Cargo.toml`; exclude writer entry points and implicit broker defaults.
-- [ ] T002 Specify deny-by-default grant, manifest and budget validators in `crates/shadow/src/main.rs` and freeze closed message fixtures in `crates/shadow/tests/boundary.rs`.
+- [X] T001 Review [plan](plan.md), ADR-0001, dependency licenses and packaging against `Cargo.toml` and `crates/shadow/Cargo.toml`; exclude writer entry points and implicit broker defaults.
+- [X] T002 Specify deny-by-default grant, manifest and budget validators in `crates/shadow/src/main.rs` and freeze closed message fixtures in `crates/shadow/tests/boundary.rs`.
 
 ## Phase 2 — Foundation (after T002)
 
